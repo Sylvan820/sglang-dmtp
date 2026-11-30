@@ -1,5 +1,6 @@
 # DMTP: A Better First Token for Block Drafting via MTP
 
+[![arXiv](https://img.shields.io/badge/arXiv-2611.37561-b31b1b?style=flat-square&logo=arxiv&logoColor=white)](https://arxiv.org/abs/2611.37561)
 [![Blog](https://img.shields.io/badge/Blog-EN%20%2F%20ZH-0f766e?style=flat-square&logo=readthedocs&logoColor=white)](https://sylvan820.github.io/D-MTP/)
 [![Models](https://img.shields.io/badge/Models-Hugging%20Face-ffcc4d?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/Piggy12)
 [![SGLang PR](https://img.shields.io/badge/SGLang-PR%20%2350270-2563eb?style=flat-square&logo=github&logoColor=white)](https://github.com/sgl-project/sglang/pull/50270)
@@ -131,7 +132,10 @@ Runtime code retains SGLang's [Apache-2.0 license](LICENSE). DMTP draft weight l
   author = {Shen, Yuhao and Huang, Jianuo and Zhang, Yi and Yang, Xu and Yu, Hao and Wang, Xin and Li, Yucheng and Jiang, Huiqiang and Lin, Xi and Liu, Di and Zhang, Jun and Liu, Tianyu and Zheng, Bo and Liu, Dayiheng and Zhang, Jianwei and Wang, Cong},
   title  = {{DMTP}: A Better First Token for Block Drafting via MTP},
   year   = {2026},
-  url    = {https://sylvan820.github.io/D-MTP/}
+  eprint = {2611.37561},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.AI},
+  url    = {https://arxiv.org/abs/2611.37561}
 }
 ```
 
