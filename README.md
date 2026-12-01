@@ -8,7 +8,7 @@
 
 DMTP combines pretrained native MTP with parallel DFlash2 drafting. MTP proposes the first token; DFlash2 uses that proposal and its predictive representation to draft the remaining block in parallel. The target verifies the combined proposals.
 
-This is a DMTP-enabled SGLang fork, supporting the dense FA3 path for Qwen3.6-27B and the HC/QSA path for Qwen3.8 Flash Next. Both paths are maintained on **`main`**.
+This is a DMTP-enabled SGLang fork, supporting dense FA3 inference for Qwen3.6-27B and Qwen3.8-27B, plus the HC/QSA path for Qwen3.8 Flash Next. All three paths are maintained on **`main`**.
 
 ![DMTP architecture](docs/dmtp/architecture.png)
 
@@ -27,7 +27,7 @@ See the [blog](https://sylvan820.github.io/D-MTP/) for motivation, ablations, an
 | Draft | Target | Runtime |
 | :--- | :--- | :--- |
 | [Qwen3.6-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP) | [Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) | Dense FA3 |
-| [Qwen3.8-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP) | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | See model card for runtime compatibility |
+| [Qwen3.8-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP) | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense FA3, low-rank linear T1 residual |
 | [Qwen3.8-next-120b-dmtp](https://huggingface.co/Piggy12/Qwen3.8-next-120b-dmtp) | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | HC/QSA |
 
 These repositories contain draft weights only. Matching target weights, native MTP, shared embeddings, and the language-model head are supplied separately. Use the target paired with the draft; the two launch configurations are not interchangeable.
@@ -53,6 +53,24 @@ hf auth login
 ```
 
 ## Inference
+
+### Qwen3.8-27B: Dense FA3, Low-Rank Linear Residual
+
+This checkpoint is the iter3634 continuation of the public DFlash2 draft. It uses a rank-256 linear residual with no SiLU, applied only to the T1 embedding. Use the matching Qwen3.8-27B target with its native MTP weights; the HF repository contains draft weights only. The launcher below defaults to the checkpoint's 32K context configuration and the validated TP4 layout. Other TP sizes and long-context settings should be validated on the target hardware.
+
+```bash
+hf download Qwen/Qwen3.8-27B --local-dir ./models/Qwen3.8-27B
+hf download Piggy12/Qwen3.8-27B-DMTP --local-dir ./models/Qwen3.8-27B-DMTP
+
+TARGET_MODEL="$PWD/models/Qwen3.8-27B" \
+DRAFT_MODEL="$PWD/models/Qwen3.8-27B-DMTP" \
+TP_SIZE=4 CONTEXT_LENGTH=32768 MAX_RUNNING_REQUESTS=32 PORT=39532 \
+bash ./scripts/dmtp/serve_qwen38_27b.sh
+```
+
+The preparation step writes a runtime-compatible config into a separate cache directory and links the downloaded weight files; it does not edit the HF model directory. The server uses BF16, page size 1, FA3 for target and draft attention, the eight-slot `[A, T1, MASK x 6]` block with seven proposals, decode CUDA Graphs, eager prefill, and token-wise rejection sampling. The runtime supports TP selection rather than hard-coding TP4, but TP4 is the reference configuration documented here. Keep concurrency and KV capacity within available GPU memory. Long-context evaluation used up to 262,144 context tokens with a 2,097,152-token aggregate KV budget; this is a measured recipe, not the download's default context setting.
+
+This 27B checkpoint is **not** compatible with the older SiLU-residual launcher bundled with earlier model versions. Its residual is `W_up W_down RMS(h_MTP)` with no activation; do not insert SiLU or change the target-layer indices. It is the dense FA3 path, not the 120B HC/QSA path.
 
 ### Qwen3.6-27B: Dense FA3
 
