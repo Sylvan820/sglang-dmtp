@@ -29,13 +29,9 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_loader.weight_utils import (
-    default_weight_loader,
-    maybe_remap_kv_scale_name,
-)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER, Qwen3_5ForCausalLM
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -43,7 +39,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import get_bool_env_var, is_hip, is_npu
+from sglang.srt.utils import add_prefix, get_bool_env_var, is_hip, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -227,7 +223,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 )
 
             if input_embeds is None:
-                input_embeds = self.model.embed_tokens(input_ids)
+                full_embed = getattr(self, "_full_embed_gpu", None)
+                if full_embed is not None:
+                    input_embeds = torch.nn.functional.embedding(input_ids, full_embed)
+                else:
+                    input_embeds = self.model.embed_tokens(input_ids)
 
             hidden_states = forward_batch.spec_info.hidden_states
 
@@ -375,10 +375,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
             if ".self_attn." in name:
                 name = name.replace(".self_attn", "")
-            if is_npu() and ".fa_" in name:
-                name = maybe_remap_kv_scale_name(name, params_dict)
-                if name is None:
-                    continue
 
             if (
                 _use_aiter
