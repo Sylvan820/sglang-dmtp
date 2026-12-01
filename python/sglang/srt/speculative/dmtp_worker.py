@@ -66,6 +66,9 @@ class DMTPWorkerV2(DFlashWorkerV2):
             "DMTP upstream adapter: DF slots=%d, Target slots=8, proposals=7", slots
         )
 
+    def _should_cache_full_embed_weight(self) -> bool:
+        return True
+
     @property
     def tp_rank(self):
         return get_parallel().tp_rank
@@ -112,7 +115,7 @@ class DMTPWorkerV2(DFlashWorkerV2):
         super().init_attention_backends()
         backend = self.draft_model_runner.attn_backend
         backend.speculative_num_draft_tokens = self._mtp_first.draft_slots
-        self._mtp_first.configure_attention(backend)
+        self._mtp_first.configure_attention(backend, self._mtp_first.window)
         self._mtp_first.native.init_attention_backends()
 
     def _maybe_build_draft_sampler(self):
@@ -156,6 +159,8 @@ class DMTPWorkerV2(DFlashWorkerV2):
             and backend.mtp_anchor_fa3.capture_calls < 1
         ):
             raise RuntimeError("DMTP anchor-relative FA3 adapter was not captured")
+        if self._full_embed_gpu is not None:
+            self._mtp_first.native.worker.model_runner.model._full_embed_gpu = self._full_embed_gpu
         self._mtp_first.native.init_cuda_graphs()
         self._mtp_first.init_graphs()
 

@@ -1508,8 +1508,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 mask_emb_path,
             )
 
+    def _should_cache_full_embed_weight(self) -> bool:
+        return bool(get_parallel().attn_dp_enabled)
+
     def _cache_full_embed_weight(self) -> None:
-        if not get_parallel().attn_dp_enabled:
+        if not self._should_cache_full_embed_weight():
             return
         embedding = unwrap_lora_layer(
             _resolve_dflash_embedding_module(
@@ -3264,10 +3267,23 @@ class DFlashWorkerV2(BaseSpecWorker):
                 chain_stride=block_size,
             )
 
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+
+        _dmtp_async_launched = False
+        if dmtp is not None and hasattr(dmtp, "commit_async"):
+            dmtp.graph_used['target'] = bool(can_run_cuda_graph)
+            if getattr(dmtp, "uses_hc", False):
+                dmtp.commit_async(candidates, accept_len, bonus, None, new_seq_lens,
+                                  verify_out_cache_loc_2d, hc=logits_output.dmtp_target_hc)
+                logits_output.dmtp_target_hc = None
+            else:
+                dmtp.commit_async(candidates, accept_len, bonus, None, new_seq_lens,
+                                  verify_out_cache_loc_2d)
+            _dmtp_async_launched = True
+
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
-            if new_seq_lens is None:
-                new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
             self._update_target_mamba_state_after_verify(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
@@ -3275,8 +3291,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 commit_lens=commit_lens,
             )
 
-        if new_seq_lens is None:
-            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
 
@@ -3288,7 +3302,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         hidden = hidden.view(bs, int(self.block_size), -1)
 
-        if dmtp is not None:
+        if dmtp is not None and not _dmtp_async_launched:
             dmtp.graph_used["target"] = bool(can_run_cuda_graph)
             hc_kwargs = (
                 {"hc": logits_output.dmtp_target_hc}
@@ -3326,6 +3340,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             positions=positions,
             commit_lens=commit_lens,
         )
+
+        if _dmtp_async_launched:
+            dmtp.wait_commit()
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None

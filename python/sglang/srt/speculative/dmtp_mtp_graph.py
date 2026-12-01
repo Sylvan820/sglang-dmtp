@@ -66,6 +66,7 @@ class DMTPMTPGraphRunner:
         )
         self.graphs, self.outputs, self.batches = {}, {}, {}
         stream = torch.cuda.Stream(device=device)
+        self.replay_stream = stream
         stream.wait_stream(torch.cuda.current_stream())
         pool = torch.cuda.graph_pool_handle()
         with (
@@ -164,6 +165,18 @@ class DMTPMTPGraphRunner:
             tail.forward(output.hidden_states.index_select(0, last))
         return output.hidden_states
 
+    def replay_direct(self, bs, *, max_k_hint=None, clone_tail=True):
+        if bs not in self.graphs:
+            raise ValueError("DMTP MTP replay requires an exact captured batch")
+        target = self.batches[bs]
+        target._dmtp_max_k_hint = max_k_hint
+        with scoped_config(**mtp_config(self.native.owner)):
+            self.backend.init_forward_metadata_out_graph(target, in_capture=True)
+            self.graphs[bs].replay()
+        if getattr(self.native, 'tail', None) is not None:
+            self.tail_result = self.native.tail.read(bs, clone=clone_tail)
+        return LogitsProcessorOutput(next_token_logits=None, hidden_states=self.outputs[bs])
+
     def replay(self, batch):
         bs, b = batch.batch_size, self.buffers
         if bs not in self.graphs or batch.input_ids.numel() != bs * 8:
@@ -183,6 +196,7 @@ class DMTPMTPGraphRunner:
         b.num_correct_drafts[:bs].copy_(batch.spec_info.num_correct_drafts)
         b.num_accept_tokens[:bs].copy_(batch.spec_info.num_accept_tokens)
         target = self.batches[bs]
+        target._dmtp_max_k_hint = getattr(batch, '_dmtp_max_k_hint', None)
         with scoped_config(**mtp_config(self.native.owner)):
             self.backend.init_forward_metadata_out_graph(target, in_capture=True)
             self.graphs[bs].replay()
