@@ -17,15 +17,18 @@ class DMTPGraphSamplingTail:
         self.model = self.worker.draft_model
         self.model.lm_head = controller.head
         self.t1, self.scored_start = t1, scored_start
+        self.tail_slots = int(getattr(controller, "tail_slots", 6))
         self.top_k = getattr(self.model.candidate_selector, 'top_k', 16)
         self.maximum = self.worker.server_args.max_running_requests
         self.fast_pipeline = True
         weight = controller.head.weight
         self.temperatures = torch.ones(self.maximum, device=weight.device)
         self.greedy_mask = torch.ones(self.maximum, dtype=torch.bool, device=weight.device)
-        self.coins = torch.zeros(self.maximum, 1 if t1 else 6, device=weight.device)
+        self.coins = torch.zeros(self.maximum, 1 if t1 else self.tail_slots, device=weight.device)
         self.block_ids = torch.full((self.maximum, 8), int(self.worker._mask_token_id),
                                     dtype=torch.int64, device=weight.device)
+        if getattr(self.worker, "_consecutive_mask", False):
+            self.block_ids[:, 1:].add_(torch.arange(7, dtype=torch.int64, device=weight.device))
         self.outputs = {}
         self.captured_outputs = None
         self.embedding = self.worker.target_worker.model_runner.model.get_input_embeddings()
@@ -50,6 +53,8 @@ class DMTPGraphSamplingTail:
             return self.signature() == self.initial_signature
         if (self.worker.draft_model is not self.model
                 or self.worker.target_worker.model_runner.model.lm_head is not self.controller.head
+                or self.model.mtp_prefix_conditioner is not self.conditioner
+                or self.worker.target_worker.model_runner.model.get_input_embeddings() is not self.embedding
                 or (self.model.training, self.controller.head.training) != self._init_training):
             return False
         for t, ptr, ver in self._watched:
@@ -99,6 +104,8 @@ class DMTPGraphSamplingTail:
             self.greedy_mask[:bs].copy_(mask)
         if not self.fast_pipeline:
             self.block_ids[:bs].fill_(int(self.worker._mask_token_id))
+            if getattr(self.worker, "_consecutive_mask", False):
+                self.block_ids[:bs, 1:].add_(torch.arange(7, dtype=torch.int64, device=self.block_ids.device))
         if self.t1 or not self.fast_pipeline:
             self.block_ids[:bs, 0].copy_(anchors)
         if not (self.fast_pipeline and anchors.is_cuda):
@@ -128,7 +135,7 @@ class DMTPGraphSamplingTail:
             scored, anchors = hidden[:, None], self.block_ids[:bs, 0]
         else:
             bs = hidden.shape[0] // 8
-            scored = hidden.view(bs, 8, -1)[:, self.scored_start:self.scored_start + 6]
+            scored = hidden.view(bs, 8, -1)[:, self.scored_start:self.scored_start + self.tail_slots]
             anchors = input_ids.view(bs, 8)[:, 1]
         if draw_coins and self.fast_pipeline and hidden.is_cuda:
             # In-graph Philox draw, matching upstream _SelectorDraftSampler.

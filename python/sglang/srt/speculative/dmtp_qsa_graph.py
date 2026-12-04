@@ -28,7 +28,7 @@ class QSAMTPGraph:
         self.native = native
         self.runner = native.runner
         self.capacity = native.owner.server_args.max_running_requests
-        self.width = 8
+        self.width = int(getattr(getattr(native, "owner", None), "block_size", 8))
         self.runner.graph_shared_output = GraphSharedOutput.create_for_model_runner(self.runner)
         if self.runner.graph_shared_output is None:
             raise ValueError("Native QSA MTP requires graph-enabled shared output initialization")
@@ -61,7 +61,7 @@ class QSAMTPGraph:
         try:
             self.graph_runner = _QSAExtendRunner(worker,
                 draft_extend_attn_backend=self.runner.attn_backend,
-                speculative_num_steps=7)
+                speculative_num_steps=self.width - 1)
         finally:
             self.runner.model.forward = original_forward
         if self.graph_runner.captured_req_width != self.width:

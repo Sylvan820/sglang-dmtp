@@ -69,6 +69,9 @@ class DMTPWorkerV2(DFlashWorkerV2):
     def _should_cache_full_embed_weight(self) -> bool:
         return True
 
+    def _should_cache_full_embed_weight(self) -> bool:
+        return True
+
     @property
     def tp_rank(self):
         return get_parallel().tp_rank

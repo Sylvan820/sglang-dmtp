@@ -1,37 +1,123 @@
-"""Tensor contracts for the opt-in, four-slot QSA DMTP adapter."""
+"""Tensor contracts and unified config detection for DMTP / QSA DMTP adapters."""
 
 import torch
 from torch import nn
 
+LEGACY_DMTP_ARCHITECTURES = frozenset({
+    "DFlashMTPPrefixDraftModel",
+    "DFlashMTPAblationDraftModel",
+    "DFlash2T1ResidualDraftModel",
+    "DFlash2T1LowRankResidualDraftModel",
+    "Qwen4DMTPT1DraftModel",
+})
 
-def validate_draft_contract(config):
-    dc = config.dflash_config
-    required = {
-        "mtp_t1_fusion": True,
-        "mtp_t1_residual": True,
-        "mtp_t1_input_slot": 1,
-        "scored_query_slots": list(range(1, 8)),
-        "total_proposal_token_count": 8,
-        "mtp_fusion_norm_zero_centered_gamma": False,
+
+def has_dmtp_mtp_config(config) -> bool:
+    dc = getattr(config, "dflash_config", None) or {}
+    return bool(dc.get("mtp") or dc.get("mtp_prefix") or dc.get("mtp_t1_residual"))
+
+
+def is_dmtp_draft_config(config) -> bool:
+    if config is None:
+        return False
+    archs = getattr(config, "architectures", None) or ()
+    if any(a in LEGACY_DMTP_ARCHITECTURES for a in archs):
+        return True
+    return has_dmtp_mtp_config(config)
+
+
+def is_lowrank_t1_residual(config) -> bool:
+    dc = getattr(config, "dflash_config", None) or {}
+    if dc.get("mtp_t1_fusion") is True:
+        return False
+    res_type = dc.get("mtp_t1_residual_type")
+    if res_type in (None, "frozen_t1_lowrank_rmsnorm", "low_rank_linear"):
+        return has_dmtp_mtp_config(config)
+    return False
+
+
+def _resolve_lowrank_rank(config) -> int:
+    dc = getattr(config, "dflash_config", None) or {}
+    mtp_val = dc.get("mtp")
+    mtp_rank = mtp_val.get("rank") if isinstance(mtp_val, dict) else None
+    rank = dc.get("mtp_t1_residual_rank") or dc.get("mtp_prefix_rank") or mtp_rank or 256
+    return int(rank)
+
+
+def _resolve_residual_eps(config) -> float:
+    dc = getattr(config, "dflash_config", None) or {}
+    return float(
+        dc.get("mtp_t1_residual_eps", dc.get("mtp_prefix_eps", getattr(config, "rms_norm_eps", 1e-6)))
+    )
+
+
+def validate_draft_contract(config) -> dict:
+    dc = getattr(config, "dflash_config", None) or {}
+    if dc.get("mtp_t1_fusion") is True:
+        # Legacy QSA T1 FC-fusion contract (Qwen3.8-Flash-Next 120B)
+        required = {
+            "mtp_t1_fusion": True,
+            "mtp_t1_residual": True,
+            "mtp_t1_input_slot": 1,
+            "scored_query_slots": list(range(1, 8)),
+            "total_proposal_token_count": 8,
+            "mtp_fusion_norm_zero_centered_gamma": False,
+        }
+        if dc.get("mtp_drop_anchor", False) or any(
+            key not in dc or dc[key] != value for key, value in required.items()
+        ):
+            raise ValueError("QSA DMTP requires the trained dual-anchor T1 FC-residual contract")
+        if dc.get("target_layer_ids") != [5, 15, 25, 35, 45]:
+            raise ValueError("QSA DMTP requires the five completed HC-mean features")
+        if dc.get("target_hidden_source") not in ("post_layer_hc_mean", "layer_output_mean"):
+            raise ValueError("QSA DMTP requires explicit completed-layer HC means")
+        if dc.get("mtp_prefix_concat_order", ["T1_embedding", "mtp_t1_hidden"]) != [
+            "T1_embedding",
+            "mtp_t1_hidden",
+        ]:
+            raise ValueError("Unsupported conditioner concatenation order")
+        return {
+            "mode": "t1_fusion",
+            "rank": 0,
+            "eps": float(getattr(config, "rms_norm_eps", 1e-6)),
+            "block_size": 8,
+            "tail_slots": 6,
+            "verify_slots": 8,
+            "consecutive_mask": False,
+        }
+
+    # Default DMTP low-rank linear T1 residual contract (e.g. Qwen4-35B-A3B DFlash2+MTP)
+    if not has_dmtp_mtp_config(config):
+        raise ValueError("QSA DMTP requires mtp / mtp_prefix / mtp_t1_residual in dflash_config")
+    if dc.get("mtp_drop_anchor", False):
+        raise ValueError("DMTP low-rank residual requires dual-anchor [A, T1, MASK*6]")
+    if dc.get("mtp_t1_residual_norm_zero_centered_gamma", False):
+        raise ValueError("DMTP low-rank residual uses standard RMSNorm (zero_centered_gamma=False)")
+    if dc.get("mtp_t1_input_slot", 1) != 1:
+        raise ValueError(f"Unsupported mtp_t1_input_slot={dc.get('mtp_t1_input_slot')!r}")
+    block_size = int(dc.get("block_size", getattr(config, "block_size", 8)))
+    if block_size != 8:
+        raise ValueError(f"DMTP currently requires draft block_size=8, got {block_size}")
+    hidden_size = int(getattr(config, "hidden_size"))
+    rank = _resolve_lowrank_rank(config)
+    if rank <= 0 or rank > hidden_size:
+        raise ValueError(f"Invalid low-rank T1 residual rank={rank} for hidden_size={hidden_size}")
+    # Default DMTP 7-1-8: 1 MTP proposal + 6 DFlash proposals = 7 proposals, 8 verify slots
+    tail_slots = int(dc.get("dflash_proposal_token_count", 6))
+    if tail_slots not in (6, 7):
+        raise ValueError(f"Unsupported DMTP tail_slots={tail_slots}")
+    verify_slots = int(dc.get("total_proposal_token_count", 1 + 1 + tail_slots))
+    if verify_slots not in (8, 9):
+        raise ValueError(f"Unsupported DMTP verify_slots={verify_slots}")
+    return {
+        "mode": "frozen_t1_lowrank_rmsnorm",
+        "rank": rank,
+        "eps": _resolve_residual_eps(config),
+        "block_size": block_size,
+        "tail_slots": tail_slots,
+        "verify_slots": verify_slots,
+        "consecutive_mask": dc.get("mask_mode") == "consecutive",
     }
-    if dc.get("mtp_drop_anchor", False) or any(
-        key not in dc or dc[key] != value for key, value in required.items()
-    ):
-        raise ValueError(
-            "QSA DMTP requires the trained dual-anchor T1 FC-residual contract"
-        )
-    if dc.get("target_layer_ids") != [5, 15, 25, 35, 45]:
-        raise ValueError("QSA DMTP requires the five completed HC-mean features")
-    if dc.get("target_hidden_source") not in (
-        "post_layer_hc_mean",
-        "layer_output_mean",
-    ):
-        raise ValueError("QSA DMTP requires explicit completed-layer HC means")
-    if dc.get("mtp_prefix_concat_order", ["T1_embedding", "mtp_t1_hidden"]) != [
-        "T1_embedding",
-        "mtp_t1_hidden",
-    ]:
-        raise ValueError("Unsupported conditioner concatenation order")
 
 
 class T1Conditioner(nn.Module):
@@ -55,6 +141,51 @@ class T1Conditioner(nn.Module):
         return embedding + self.linear_fc(
             torch.cat((self.norm1(embedding), self.norm2(hidden)), dim=-1)
         )
+
+
+class FrozenT1LowRankResidualConditioner(nn.Module):
+    """Default low-rank linear T1 residual: emb[1] += proj(down_proj(RMSNorm(hidden)))."""
+
+    draft_slots = 8
+
+    def __init__(self, hidden_size: int, rank: int, eps: float):
+        super().__init__()
+        if rank <= 0 or rank > hidden_size:
+            raise ValueError(f"Invalid low-rank residual rank={rank} for hidden_size={hidden_size}")
+        self.hidden_size = int(hidden_size)
+        self.rank = int(rank)
+        self.eps = float(eps)
+        self.norm = nn.RMSNorm(self.hidden_size, eps=self.eps)
+        self.down_proj = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.proj = nn.Linear(self.rank, self.hidden_size, bias=False)
+
+    def _delta(self, hidden: torch.Tensor) -> torch.Tensor:
+        return self.proj(self.down_proj(self.norm(hidden.detach())))
+
+    def forward(self, embedding: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        if embedding.ndim == 3:
+            if embedding.shape[1] != self.draft_slots:
+                raise ValueError("Low-rank T1 conditioner requires eight query rows")
+            blocks = embedding.clone()
+            blocks[:, 1] = blocks[:, 1] + self._delta(hidden)
+            return blocks
+        if embedding.shape != hidden.shape:
+            raise ValueError("T1 embedding requires the H-wide MTP head input, not HC")
+        return embedding + self._delta(hidden)
+
+    def forward_inplace(self, blocks: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        if blocks.ndim != 3 or blocks.shape[1] != self.draft_slots:
+            raise ValueError("Low-rank T1 conditioner requires [B, 8, H]")
+        blocks[:, 1].add_(self._delta(hidden))
+        return blocks
+
+
+def build_t1_conditioner(config) -> nn.Module:
+    contract = validate_draft_contract(config)
+    hidden_size = int(config.hidden_size)
+    if contract["mode"] == "t1_fusion":
+        return T1Conditioner(hidden_size, contract["eps"])
+    return FrozenT1LowRankResidualConditioner(hidden_size, contract["rank"], contract["eps"])
 
 
 def shifted_prompt(tokens, lengths, anchors):
@@ -83,7 +214,7 @@ def committed_inputs(candidates, commit_lens, bonus):
     )
     shifted = torch.zeros_like(candidates)
     shifted[:, :-1] = candidates[:, 1:]
-    shifted.scatter_(1, (commit_lens.long() - 1)[:, None], bonus[:, None])
+    shifted.scatter_(1, (commit_lens.long() - 1)[:, None], bonus[:, None].to(candidates))
     return shifted
 
 

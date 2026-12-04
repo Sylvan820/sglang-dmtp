@@ -29,7 +29,7 @@ def _prepare(
     prefix = tl.load(META + request)
     count = tl.load(META + B + request)
     start = tl.load(META + 2 * B + request)
-    offset = tl.arange(0, 8)
+    offset = tl.arange(0, 16)
     row = start + offset
     position = prefix + offset
     valid = offset < count
@@ -47,18 +47,12 @@ def _prepare(
 
 def prepare_append(req_indices, prefixes, lengths, locations, mapping=None):
     bs, rows = len(lengths), sum(lengths)
-    if (
-        not bs
-        or len(prefixes) != bs
-        or req_indices.numel() != bs
-        or locations.numel() != rows
-        or any(n < 1 or n > 8 for n in lengths)
-    ):
-        raise ValueError("QSA packed metadata requires aligned 1..8 committed rows")
-    if mapping is not None and any(
-        p < 0 or p + n > mapping.shape[1] for p, n in zip(prefixes, lengths)
-    ):
-        raise ValueError("Private QSA MTP append exceeds context capacity")
+    if (not bs or len(prefixes) != bs or req_indices.numel() != bs
+            or locations.numel() != rows or any(n < 1 or n > 9 for n in lengths)):
+        raise ValueError('QSA packed metadata requires aligned 1..9 committed rows')
+    if mapping is not None and any(p < 0 or p+n > mapping.shape[1]
+                                   for p, n in zip(prefixes, lengths)):
+        raise ValueError('Private QSA MTP append exceeds context capacity')
     starts = [0, *accumulate(lengths[:-1])]
     device = req_indices.device
     metadata = torch.tensor(
@@ -170,67 +164,32 @@ def stage_graph_inputs(batch, buffers, n):
     buffers.hidden_states[count:n].zero_()
 
 
-@triton.jit(do_not_specialize=["B", "ROWS"])
-def _pack_committed(
-    CANDIDATES,
-    BONUS,
-    HC,
-    LOC,
-    REQS,
-    META,
-    TABLE,
-    IDS,
-    HIDDEN,
-    OUT_LOC,
-    POS,
-    MROPE,
-    TOTAL,
-    CORRECT,
-    LAST,
-    B,
-    ROWS,
-    CAP: tl.constexpr,
-    H: tl.constexpr,
-    C0: tl.constexpr,
-    C1: tl.constexpr,
-    BONUS_STRIDE: tl.constexpr,
-    H0: tl.constexpr,
-    H1: tl.constexpr,
-    H2: tl.constexpr,
-    L0: tl.constexpr,
-    L1: tl.constexpr,
-    R0: tl.constexpr,
-    T0: tl.constexpr,
-    T1: tl.constexpr,
-    PRIVATE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    DEVICE_ROWS: tl.constexpr = False,
-):
+@triton.jit(do_not_specialize=['B', 'ROWS'])
+def _pack_committed(CANDIDATES, BONUS, HC, LOC, REQS, META, TABLE,
+                    IDS, HIDDEN, OUT_LOC, POS, MROPE, TOTAL, CORRECT, LAST,
+                    B, ROWS, CAP: tl.constexpr, H: tl.constexpr,
+                    C0: tl.constexpr, C1: tl.constexpr, BONUS_STRIDE: tl.constexpr,
+                    H0: tl.constexpr, H1: tl.constexpr, H2: tl.constexpr,
+                    L0: tl.constexpr, L1: tl.constexpr, R0: tl.constexpr,
+                    T0: tl.constexpr, T1: tl.constexpr, PRIVATE: tl.constexpr,
+                    BLOCK: tl.constexpr, WIDTH: tl.constexpr = 8,
+                    DEVICE_ROWS: tl.constexpr = False):
     total_rows = tl.load(ROWS) if DEVICE_ROWS else ROWS
     request, tile = tl.program_id(0), tl.program_id(1)
-    prefix = tl.load(META + request)
-    count = tl.load(META + B + request)
-    start = tl.load(META + 2 * B + request)
-    j, d = tl.arange(0, 8), tile * BLOCK + tl.arange(0, BLOCK)
-    row = start + j
-    padding_row = request * 8 + j
-    valid = j < count
-    padding = padding_row >= total_rows
-    hidden = tl.load(
-        HC + request * H0 + j[:, None] * H1 + d[None, :] * H2,
-        valid[:, None] & (d[None, :] < H),
-        other=0,
-    )
-    tl.store(
-        HIDDEN + row[:, None] * H + d[None, :],
-        hidden,
-        valid[:, None] & (d[None, :] < H),
-    )
-    tl.store(
-        HIDDEN + padding_row[:, None] * H + d[None, :],
-        0,
-        padding[:, None] & (d[None, :] < H),
-    )
+    prefix = tl.load(META+request)
+    count = tl.load(META+B+request)
+    start = tl.load(META+2*B+request)
+    j, d = tl.arange(0, 16), tile*BLOCK+tl.arange(0,BLOCK)
+    row = start+j
+    padding_row = request*WIDTH+j
+    valid = (j < count) & (j < WIDTH)
+    padding = (j < WIDTH) & (padding_row >= total_rows)
+    hidden = tl.load(HC+request*H0+j[:,None]*H1+d[None,:]*H2,
+                     valid[:,None] & (d[None,:] < H), other=0)
+    tl.store(HIDDEN+row[:,None]*H+d[None,:],hidden,
+             valid[:,None] & (d[None,:] < H))
+    tl.store(HIDDEN+padding_row[:,None]*H+d[None,:],0,
+             padding[:,None] & (d[None,:] < H))
     if tile == 0:
         token = tl.load(
             CANDIDATES + request * C0 + (j + 1) * C1, j < count - 1, other=0
@@ -257,21 +216,14 @@ def _pack_committed(
 
 
 @triton.jit
-def _device_commit_metadata(
-    ACCEPT,
-    TOTALS,
-    META,
-    VALID,
-    B: tl.constexpr,
-    A_STRIDE: tl.constexpr,
-    T_STRIDE: tl.constexpr,
-    LIMIT: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
+def _device_commit_metadata(ACCEPT, TOTALS, META, VALID, B: tl.constexpr,
+                            A_STRIDE: tl.constexpr, T_STRIDE: tl.constexpr,
+                            LIMIT: tl.constexpr, BLOCK: tl.constexpr,
+                            WIDTH: tl.constexpr = 8):
     i = tl.arange(0, BLOCK)
-    count = tl.load(ACCEPT + i * A_STRIDE, i < B, other=-1).to(tl.int32) + 1
-    total = tl.load(TOTALS + i * T_STRIDE, i < B, other=0).to(tl.int32)
-    ok = (count >= 1) & (count <= 8) & (total >= count) & (total <= LIMIT)
+    count = tl.load(ACCEPT+i*A_STRIDE, i < B, other=-1).to(tl.int32)+1
+    total = tl.load(TOTALS+i*T_STRIDE, i < B, other=0).to(tl.int32)
+    ok = (count >= 1) & (count <= WIDTH) & (total >= count) & (total <= LIMIT)
     count = tl.where((i < B) & ok, count, 0)
     end = tl.cumsum(count)
     tl.store(META + i, tl.where(ok, total - count, 0), i < B)
@@ -297,27 +249,17 @@ def pack_committed_inputs(
 ):
     gpu_only = accept_len is not None
     bs = candidates.shape[0] if gpu_only else len(lengths)
-    rows = bs * 8 if gpu_only else sum(lengths)
-    if (
-        not bs
-        or candidates.shape != (bs, 8)
-        or locations.shape != (bs, 8)
-        or hc.shape[:2] != (bs, 8)
-        or bonus.numel() != bs
-        or req_indices.numel() != bs
-        or (
-            not gpu_only
-            and (len(prefixes) != bs or any(n < 1 or n > 8 for n in lengths))
-        )
-        or bs * 8 > buffers.input_ids.numel()
-    ):
-        raise ValueError("Invalid direct QSA commit pack")
-    if (
-        not gpu_only
-        and mapping is not None
-        and any(p < 0 or p + n > mapping.shape[1] for p, n in zip(prefixes, lengths))
-    ):
-        raise ValueError("Private QSA MTP append exceeds context capacity")
+    width = int(candidates.shape[1]) if candidates.ndim == 2 else 0
+    rows = bs * width if gpu_only else sum(lengths)
+    if (not bs or width not in (8, 9) or candidates.shape != (bs, width) or locations.shape != (bs, width)
+            or hc.shape[:2] != (bs, width) or bonus.numel() != bs
+            or req_indices.numel() != bs
+            or (not gpu_only and (len(prefixes) != bs or any(n < 1 or n > width for n in lengths)))
+            or bs * width > buffers.input_ids.numel()):
+        raise ValueError('Invalid direct QSA commit pack')
+    if not gpu_only and mapping is not None and any(p < 0 or p+n > mapping.shape[1]
+                                   for p,n in zip(prefixes,lengths)):
+        raise ValueError('Private QSA MTP append exceeds context capacity')
     if gpu_only:
         if (
             not hc.is_cuda
@@ -346,11 +288,9 @@ def pack_committed_inputs(
             accept_len.stride(0),
             new_lengths.stride(0),
             mapping.shape[1] if mapping is not None else 2147483647,
-            triton.next_power_of_2(bs),
-            num_warps=1,
-        )
-        torch._assert_async(valid, "Invalid QSA committed lengths/context capacity")
-        prefix, lens, start = metadata[: 3 * bs].view(3, bs).unbind(0)
+            triton.next_power_of_2(bs), width, num_warps=1)
+        torch._assert_async(valid,'Invalid QSA committed lengths/context capacity')
+        prefix,lens,start = metadata[:3*bs].view(3,bs).unbind(0)
     else:
         starts = [0, *accumulate(lengths[:-1])]
         metadata = torch.tensor(
@@ -384,30 +324,15 @@ def pack_committed_inputs(
             *locations.stride(),
             req_indices.stride(0),
             mapping.stride(0) if mapping is not None else 0,
-            mapping.stride(1) if mapping is not None else 0,
-            mapping is not None,
-            256,
-            gpu_only,
-        )
+            mapping.stride(1) if mapping is not None else 0,mapping is not None,256,width,gpu_only)
     else:
         from sglang.srt.speculative.dmtp_qsa_contract import committed_inputs
-
-        valid = torch.arange(8)[None] < lens[:, None]
-        tokens = committed_inputs(candidates, lens, bonus)[valid]
-        _, _, totals, pos, loc, _, mrope, correct, last = prepare_append(
-            req_indices, prefixes, lengths, locations[valid], mapping
-        )
-        stage_graph_inputs(
-            SimpleNamespace(
-                input_ids=tokens,
-                positions=pos,
-                out_cache_loc=loc,
-                mrope_positions=mrope,
-                spec_info=SimpleNamespace(hidden_states=hc[valid]),
-            ),
-            buffers,
-            bs * 8,
-        )
+        valid = torch.arange(width)[None] < lens[:,None]
+        tokens = committed_inputs(candidates,lens,bonus)[valid]
+        _,_,totals,pos,loc,_,mrope,correct,last = prepare_append(
+            req_indices,prefixes,lengths,locations[valid],mapping)
+        stage_graph_inputs(SimpleNamespace(input_ids=tokens,positions=pos,out_cache_loc=loc,
+            mrope_positions=mrope,spec_info=SimpleNamespace(hidden_states=hc[valid])),buffers,bs*width)
         buffers.totals[:bs].copy_(totals)
         buffers.correct[:bs].copy_(correct)
         buffers.last[:bs].copy_(last)

@@ -13,7 +13,11 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
     compute_dflash_correct_drafts_and_bonus,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
+from sglang.kernels.ops.speculative.dspark.dspark_accept import (
+    AcceptGreedy,
+    AcceptSampling,
+    SelectMixedAccept,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -423,6 +427,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
         self._target_worker = target_worker
         self._dmtp_controller = None
+        self._consecutive_mask = False
+        self._consecutive_mask_offsets = None
         self.model_runner = target_worker.model_runner
         self._need_mamba_verify_commit = False
         self.page_size = get_schedule().page_size
@@ -1676,7 +1682,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            accept_len, bonus, _ = accept_sampling(
+            accept_len, bonus, trim = AcceptSampling.execute(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
@@ -1687,6 +1693,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cutoff_verify_lens=None,
                 block_verification=self._block_verification,
             )
+            if sampling_info is not None and sampling_info.is_any_greedy:
+                greedy_mask = resolve_greedy_mask(
+                    bs=bs, sampling_info=sampling_info, device=candidates.device
+                )
+                greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
+                    candidates=candidates,
+                    target_logits=next_token_logits,
+                    verify_num_draft_tokens=block,
+                    cutoff_verify_lens=None,
+                    fused_argmax=False,
+                )
+                selected = SelectMixedAccept.execute(
+                    greedy_mask=greedy_mask,
+                    greedy_len=greedy_len,
+                    greedy_bonus=greedy_bonus,
+                    greedy_trim=greedy_trim,
+                    sampling_len=accept_len,
+                    sampling_bonus=bonus,
+                    sampling_trim=trim,
+                )
+                accept_len, bonus = selected.correct_len, selected.bonus
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
             # buffer the next draft step overwrites. In finally because the next
@@ -2817,11 +2844,29 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
 
+        if self._consecutive_mask:
+            if (
+                self._consecutive_mask_offsets is None
+                or self._consecutive_mask_offsets.numel() != block_size - 1
+                or self._consecutive_mask_offsets.device != device
+            ):
+                self._consecutive_mask_offsets = torch.arange(
+                    block_size - 1, dtype=block_ids.dtype, device=device
+                )
+            block_ids[:, 1:].add_(self._consecutive_mask_offsets)
         dmtp = self._dmtp_controller
         draft_slots = block_size if dmtp is None else dmtp.draft_slots
+        single_anchor = dmtp is not None and draft_slots == 7
+        d9_mode = dmtp is not None and (not single_anchor) and draft_slots < block_size
+        draft_ids = (
+            block_ids[:, 1:].contiguous()
+            if single_anchor
+            else (block_ids[:, :draft_slots].contiguous() if d9_mode else block_ids)
+        )
         if dmtp is not None:
-            dmtp.t1(batch, block_ids)
-        draft_ids = block_ids
+            dmtp.t1(batch, draft_ids)
+            if d9_mode:
+                block_ids[:, 1].copy_(draft_ids[:, 1])
         prepared = dmtp.prepared_embeds if dmtp is not None else None
         if prepared is not None:
             input_embeds = prepared.reshape(bs * draft_slots, -1)
@@ -2905,10 +2950,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             input_ids=draft_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
-            out_cache_loc=verify_out_cache_loc,
+            out_cache_loc=(
+                verify_out_cache_loc_2d[:, :draft_slots].contiguous().flatten()
+                if d9_mode
+                else verify_out_cache_loc
+            ),
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
-            positions=positions,
+            positions=(
+                positions_2d[:, 1:].contiguous().flatten()
+                if single_anchor
+                else (
+                    positions_2d[:, :draft_slots].contiguous().flatten()
+                    if d9_mode
+                    else positions
+                )
+            ),
             input_embeds=input_embeds,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
@@ -2921,6 +2978,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             global_num_token_non_padded_cpu=bs * draft_slots,
             can_run_decode_cuda_graph=batch.can_run_decode_cuda_graph,
         )
+        if getattr(
+            getattr(self.draft_model.layers[0].self_attn, "rotary_emb", None),
+            "mrope_section",
+            None,
+        ):
+            # Stage current positions for graph replay instead of stale zeros.
+            forward_batch.mrope_positions = forward_batch.positions.unsqueeze(0).expand(
+                3, -1
+            )
         # The draft block writes the whole window. A compact draft reads its
         # own `req_to_token` rows over its own lengths.
         draft_translator = self.draft_model_runner.runner_ids
@@ -2934,7 +3000,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self.use_compact_draft_cache
             else iteration_ids
         )
-        draft_plan.bind(forward_batch, draft_translator)
+        draft_plan.bind(
+            forward_batch,
+            draft_translator,
+            cols=(
+                slice(1, None)
+                if single_anchor
+                else (slice(0, draft_slots) if d9_mode else None)
+            ),
+        )
         ring_block_locs = None
         if self.draft_kv_ring is not None:
             ring_block_locs = self.draft_kv_ring.block_locs(
@@ -2987,9 +3061,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                         "DMTP DF unexpectedly fell back from its captured graph"
                     )
                 checked.add(bs)
-            draft_next = dmtp.proposal(
-                draft_hidden.view(bs, draft_slots, -1), block_ids, positions_2d
-            )
+            draft_next = dmtp.proposal(draft_hidden.view(bs, draft_slots, -1),
+                                      draft_ids, positions_2d)
         elif (
             self._is_domino
             and self._draft_sampler is not None

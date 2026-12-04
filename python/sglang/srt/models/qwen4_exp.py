@@ -1743,9 +1743,13 @@ class Qwen4ExpLayerExtensionMixin:
             if self._hc_norms is not None and self.ple is None
             else None
         )
-        return self.attn_hyper_connection.mix(
+        mixed, hc_residual = self.attn_hyper_connection.mix(
             residual, normalized_input=normalized_input
         )
+        sink = getattr(self, "_dflash_post_next_hc_mix_sink", None)
+        if sink is not None:
+            sink.append(mixed.clone())
+        return mixed, hc_residual
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -2219,24 +2223,36 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_norm = next_layer.attn_hyper_connection.hc_norm
             elif self.pp_group.is_last_rank:
                 next_norm = self.hyper_connection_mixer.hc_norm
-            with (
-                get_global_expert_distribution_recorder().with_current_layer(i),
-                layer.hc_norms(normalized_input, next_norm) as norms,
-            ):
-                hidden_states = layer(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    ple_batch=ple_batch,
-                    captured_last_layer_outputs=(
-                        aux_hidden_states
-                        if getattr(layer, "_is_layer_to_capture", False)
-                        else None
-                    ),
-                )
+            dflash_source = getattr(self, "_dflash_target_hidden_source", None)
+            dflash_ids = getattr(self, "_dflash_completed_layer_ids", ())
+            capture_post_next = (
+                dflash_source == "post_next_hc_mix" and (i - 1) in dflash_ids
+            )
+            if capture_post_next:
+                assert not shards_rows, "DFlash2 capture is validated for TP-only"
+                layer._dflash_post_next_hc_mix_sink = aux_hidden_states
+            try:
+                with (
+                    get_global_expert_distribution_recorder().with_current_layer(i),
+                    layer.hc_norms(normalized_input, next_norm) as norms,
+                ):
+                    hidden_states = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        ple_batch=ple_batch,
+                        captured_last_layer_outputs=(
+                            aux_hidden_states
+                            if getattr(layer, "_is_layer_to_capture", False)
+                            else None
+                        ),
+                    )
+            finally:
+                if capture_post_next:
+                    layer._dflash_post_next_hc_mix_sink = None
 
             normalized_input = norms.output
-            if i in getattr(self, "_dflash_completed_layer_ids", ()):
+            if dflash_source != "post_next_hc_mix" and i in dflash_ids:
                 assert not shards_rows, "DFlash2 capture is validated for TP1/CP1"
                 assert hidden_states.shape[-1] == self.hc_count * self.hidden_size
                 aux_hidden_states.append(
@@ -2276,7 +2292,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if getattr(self, "_dmtp_capture_hc", False):
             # A graph-owned output, not a Python hook which only runs at capture.
             self.last_dmtp_hc = hc_hidden_states.clone()
-        if getattr(self, "_dflash_completed_layer_ids", ()):
+        dflash_ids = getattr(self, "_dflash_completed_layer_ids", ())
+        if (
+            getattr(self, "_dflash_target_hidden_source", None) == "post_next_hc_mix"
+            and (len(self.layers) - 1) in dflash_ids
+        ):
+            aux_hidden_states.append(hidden_states.clone())
+        if dflash_ids:
             return hidden_states, aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
@@ -2361,11 +2383,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
-    def set_dflash_layers_to_capture(self, layer_ids):
+    def set_dflash_layers_to_capture(self, layer_ids, target_hidden_source=None):
         assert self.pp_group.is_last_rank
-        assert list(layer_ids) == [5, 15, 25, 35, 45], layer_ids
+        ids = [int(i) for i in layer_ids]
+        if not ids or any(i < 0 or i >= len(self.model.layers) for i in ids):
+            raise ValueError(f"Invalid Qwen4 DFlash layer_ids={ids} for {len(self.model.layers)} layers")
         self.capture_aux_hidden_states = True
-        self.model._dflash_completed_layer_ids = tuple(layer_ids)
+        self.model._dflash_completed_layer_ids = tuple(ids)
+        self.model._dflash_target_hidden_source = target_hidden_source
         for layer in self.model.layers:
             layer._is_layer_to_capture = False
 
@@ -2821,4 +2846,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration]
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    pass
+
+
+EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4MoeForConditionalGeneration]

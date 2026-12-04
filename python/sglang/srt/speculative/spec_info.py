@@ -324,7 +324,21 @@ class SpeculativeAlgorithm(Enum):
             # synchronously when overlap is disabled), same as EAGLE.
             import os
 
-            if os.getenv("SGLANG_DMTP_T1_RESIDUAL", "0") == "1":
+            env_dmtp = os.getenv("SGLANG_DMTP_T1_RESIDUAL")
+            use_dmtp = env_dmtp == "1"
+            if not use_dmtp and env_dmtp != "0":
+                draft_path = getattr(server_args, "speculative_draft_model_path", None)
+                if draft_path:
+                    from sglang.srt.speculative.dmtp_qsa_contract import is_dmtp_draft_config
+                    from sglang.srt.hf_transformers.config import get_config
+
+                    draft_cfg = get_config(
+                        draft_path,
+                        trust_remote_code=getattr(server_args, "trust_remote_code", False),
+                        revision=getattr(server_args, "speculative_draft_model_revision", None),
+                    )
+                    use_dmtp = is_dmtp_draft_config(draft_cfg)
+            if use_dmtp:
                 from sglang.srt.hf_transformers.config import get_config
                 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
