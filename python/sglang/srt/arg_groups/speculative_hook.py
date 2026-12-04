@@ -407,6 +407,15 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             inferred_block_size = parse_dflash_draft_config(
                 draft_hf_config=draft_hf_config
             ).resolve_block_size(default=None)
+            from sglang.srt.speculative.dmtp_qsa_contract import (
+                is_dmtp_draft_config,
+                validate_draft_contract,
+            )
+            if is_dmtp_draft_config(draft_hf_config):
+                try:
+                    inferred_block_size = int(validate_draft_contract(draft_hf_config)["verify_slots"])
+                except Exception:
+                    pass
         except Exception as e:
             logger.warning(
                 "Failed to infer DFLASH block_size from draft model config; "
