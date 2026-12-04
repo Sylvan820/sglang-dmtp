@@ -466,6 +466,8 @@ def is_qwen4_exp(config) -> bool:
     return _hf_arch(config) in (
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLMMTP",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLMMTP",
     )
 
 
@@ -1282,7 +1284,10 @@ class ModelConfig:
 
         if (
             is_draft_model
-            and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
+            and self.hf_config.architectures[0] in (
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+            )
         ):
             # The target's ModelConfig shares this hf_config object; deep-copy
             # before the MTP rewrites below so the target keeps its full depth.
@@ -2626,6 +2631,7 @@ multimodal_model_archs = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "Qwen3ASRForConditionalGeneration",
@@ -2697,6 +2703,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",
