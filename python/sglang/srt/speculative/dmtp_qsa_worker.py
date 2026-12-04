@@ -18,8 +18,8 @@ logger = logging.getLogger(__name__)
 def validate_recipe(cfg, profile):
     if profile is None or profile.compress_ratio != 4:
         raise ValueError("DMTP HC requires the native ratio-four QSA profile")
-    if cfg("speculative_num_draft_tokens") != 8:
-        raise ValueError("DMTP HC currently uses seven proposals/eight Target slots")
+    if cfg("speculative_num_draft_tokens") not in (8, 9):
+        raise ValueError("DMTP HC supports seven or eight proposals (eight or nine Target slots)")
     if cfg("page_size") < 64 or cfg("page_size") % profile.compress_ratio:
         raise ValueError("DMTP QSA requires native paged KV, not the dense FA3 page-one pool")
     for key in ("enable_lora", "enable_two_batch_overlap", "enable_unified_memory", "enable_dp_attention"):
@@ -59,6 +59,10 @@ class QSAController:
 
     def __init__(self, worker):
         self.worker = worker
+        contract = getattr(worker.draft_model, "dmtp_contract", None) or {}
+        self.draft_slots = int(contract.get("block_size", 8))
+        self.tail_slots = int(contract.get("tail_slots", max(6, int(worker.block_size) - 2)))
+        self.verify_slots = int(contract.get("verify_slots", int(worker.block_size)))
         self.two_graphs = os.getenv('SGLANG_DMTP_QSA_TWO_DRAFT_GRAPHS', '0') == '1'
         self.head = worker.model_runner.model.lm_head
         self.native = NativeQSAMTP(worker)
@@ -263,7 +267,9 @@ class QSAController:
                 self.df_tail.check((rest, ids, q), reference)
                 self.df_checked.add(bs)
         else:
-            rest, ids, q = self.tail_selector.run(hidden[:, 1:7], block_ids[:, 1], self.sampling)
+            rest, ids, q = self.tail_selector.run(
+                hidden[:, 1:1 + self.tail_slots], block_ids[:, 1], self.sampling
+            )
             if not self.tail_selector.last_used:
                 raise RuntimeError("QSA selector graph unexpectedly unavailable")
         if not self.sampling.is_all_greedy:
@@ -372,11 +378,38 @@ class QSAMTPWorker(DFlashWorkerV2):
         if parallel.pp_size != 1 or parallel.attn_cp_size != 1 or parallel.attn_dp_enabled:
             raise ValueError("DMTP QSA currently supports TP-only execution")
         super().__init__(server_args, gpu_id, nccl_port, target_worker)
-        if type(self.draft_model).__name__ != "Qwen4DMTPT1DraftModel" or self.selector is None:
+        if not hasattr(self.draft_model, "mtp_prefix_conditioner") or self.selector is None:
             raise ValueError("QSA Target requires its matching trained HC DMTP draft")
+        contract = getattr(self.draft_model, "dmtp_contract", None) or {}
+        expected_verify = int(contract.get("verify_slots", self.block_size))
+        if int(self.block_size) != expected_verify:
+            raise ValueError(
+                f"QSA DMTP draft expects verify_slots={expected_verify}, got {self.block_size}"
+            )
+        draft_slots = int(contract.get("block_size", 8))
+        self.draft_model.set_block_size(draft_slots)
+        from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
+        self._draft_block_spec_info = make_draft_block_spec_info(
+            draft_token_num=draft_slots, device=self.device
+        )
+        self._consecutive_mask = bool(contract.get("consecutive_mask", False))
         self.draft_model.lm_head = self.model_runner.model.lm_head
         self.model_runner.model.model._dmtp_capture_hc = True
         self._dmtp_controller = QSAController(self)
+        cond = self.draft_model.mtp_prefix_conditioner
+        logger.info(
+            "DMTP_QSA_ACTIVE: arch=%s conditioner=%s verify_slots=%d draft_slots=%d tail_slots=%d consecutive_mask=%s block_verification=%s",
+            type(self.draft_model).__name__,
+            type(cond).__name__,
+            self.block_size,
+            draft_slots,
+            self._dmtp_controller.tail_slots,
+            self._consecutive_mask,
+            self._block_verification,
+        )
+
+    def _should_cache_full_embed_weight(self) -> bool:
+        return True
 
     def _should_cache_full_embed_weight(self) -> bool:
         return True
@@ -411,7 +444,11 @@ class QSAMTPWorker(DFlashWorkerV2):
             controller.native.tail = controller.mtp_tail
         config = deepcopy(get_exec().graph.cuda_graph_config)
         config.decode.bs = list(range(1, get_schedule().max_running_requests + 1))
-        with scoped_config(cuda_graph_config=config, disable_cuda_graph_padding=True):
+        with scoped_config(
+            speculative_num_draft_tokens=controller.draft_slots,
+            cuda_graph_config=config,
+            disable_cuda_graph_padding=True,
+        ):
             super().init_cuda_graphs()
         if controller.two_graphs:
             controller.df_tail.freeze_outputs()

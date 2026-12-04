@@ -217,8 +217,9 @@ class NativeQSAMTP:
         config = deepcopy(get_exec().graph.cuda_graph_config)
         config.decode.backend = Backend.FULL
         config.decode.bs = list(range(1, get_schedule().max_running_requests + 1))
+        verify_width = int(getattr(getattr(self, "owner", None), "block_size", 8))
         self.graph_fields = dict(self.fields, cuda_graph_config=config,
-                                 speculative_num_draft_tokens=8,
+                                 speculative_num_draft_tokens=verify_width,
                                  disable_cuda_graph=False, disable_cuda_graph_padding=True)
         with self.execution_scope(), scoped_config(**self.graph_fields):
             self.graph = QSAMTPGraph(self)
@@ -227,16 +228,17 @@ class NativeQSAMTP:
     def forward(self, *, tokens, hc, req_indices, locations, prefixes, lengths, decode, prepared=None, need_head=True):
         gpu_only = prepared is not None and getattr(prepared, 'gpu_only', False)
         bs = req_indices.numel()
+        verify_width = int(getattr(getattr(self, "owner", None), "block_size", 8))
         if gpu_only:
             if (not decode or prefixes is not None or lengths is not None
-                    or tokens.numel() != bs*8 or hc.shape[0] != bs*8
-                    or locations.numel() != bs*8):
+                    or tokens.numel() != bs * verify_width or hc.shape[0] != bs * verify_width
+                    or locations.numel() != bs * verify_width):
                 raise ValueError('Invalid fixed-capacity GPU QSA commit')
         elif (tokens.numel() != sum(lengths) or hc.shape[0] != tokens.numel()
                 or locations.numel() != tokens.numel() or len(prefixes) != len(lengths)
                 or req_indices.numel() != len(lengths) or any(n < 1 for n in lengths)):
             raise ValueError("QSA MTP token/HC/slot rows are misaligned")
-        if decode and not gpu_only and any(n > 8 for n in lengths):
+        if decode and not gpu_only and any(n > verify_width for n in lengths):
             raise ValueError("QSA continuation exceeds the accepted block width")
         if not decode and any(prefixes):
             raise ValueError("Only initial zero-prefix MTP prefill may use EXTEND")

@@ -10,6 +10,8 @@ def requires_anchor_window(model):
         return False
     config = model.config
     cfg = config.dflash_config
+    if cfg.get("mtp_prefix", False) and getattr(model, "mtp_prefix_conditioner", None) is not None:
+        return False
     window = cfg.get("swa_window_size")
     windows = cfg.get("draft_layer_context_windows")
     if window is None and windows is None:
