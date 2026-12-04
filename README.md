@@ -8,9 +8,13 @@
 
 DMTP combines pretrained native MTP with parallel DFlash2 drafting. MTP proposes the first token; DFlash2 uses that proposal and its predictive representation to draft the remaining block in parallel. The target verifies the combined proposals.
 
-This is a DMTP-enabled SGLang fork, supporting dense FA3 inference for Qwen3.6-27B and Qwen3.8-27B, plus the HC/QSA path for Qwen3.8 Flash Next. All three paths are maintained on **`main`**.
+This is a DMTP-enabled SGLang fork, supporting dense FA3 inference for Qwen3.6-27B and Qwen3.8-27B, plus HC/QSA inference for Qwen3.8 Flash Next and Qwen4-35B-A3B. All paths are maintained on **`main`**.
 
 ![DMTP architecture](docs/dmtp/architecture.png)
+
+## News
+
+- **December 4, 2026:** Released [Qwen4-35B-A3B-DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) and added native Qwen4 HC/QSA inference, low-rank T1 conditioning, and optimized MTP/draft CUDA Graph execution. The checkpoint is trained on CPT data covering agent, vision-language, and long-context tasks, and can be further fine-tuned on coding data.
 
 ## Method
 
@@ -26,6 +30,7 @@ See the [blog](https://sylvan820.github.io/D-MTP/) for motivation, ablations, an
 
 | Draft | Target | Runtime |
 | :--- | :--- | :--- |
+| [Qwen4-35B-A3B-DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | HC/QSA, low-rank linear T1 residual |
 | [Qwen3.6-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP) | [Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) | Dense FA3 |
 | [Qwen3.8-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP) | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense FA3, low-rank linear T1 residual |
 | [Qwen3.8-next-120b-dmtp](https://huggingface.co/Piggy12/Qwen3.8-next-120b-dmtp) | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | HC/QSA |
@@ -53,6 +58,22 @@ hf auth login
 ```
 
 ## Inference
+
+### Qwen4-35B-A3B: HC/QSA
+
+Download the matching target, including native MTP, and the draft. Use the launcher from this checkout:
+
+```bash
+hf download Qwen/Qwen4-35B-A3B --local-dir ./models/Qwen4-35B-A3B
+hf download Piggy12/Qwen4-35B-A3B-dmtp --local-dir ./models/Qwen4-35B-A3B-DMTP
+
+TARGET_MODEL="$PWD/models/Qwen4-35B-A3B" \
+DRAFT_MODEL="$PWD/models/Qwen4-35B-A3B-DMTP" \
+TP_SIZE=4 MAX_RUNNING_REQUESTS=32 PORT=39532 \
+bash ./scripts/dmtp/serve_qwen4_35b.sh
+```
+
+This path uses the checkpoint's HC features, mixed attention windows, consecutive masks, and rank-256 linear T1 residual. The launcher reads the proposal layout from the draft config; it does not rewrite the checkpoint. Decode CUDA Graphs and the fused MTP/draft pipeline are enabled, while prefill remains eager. Adjust context and KV capacity for available GPU memory. The example serves text; it does not claim multimodal serving validation.
 
 ### Qwen3.8-27B: Dense FA3, Low-Rank Linear Residual
 
