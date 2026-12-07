@@ -32,6 +32,14 @@ python scripts/dmtp/test_prefix_reuse.py --base-url http://127.0.0.1:39532
 
 The script prints client-observed streaming TTFT, end-to-end latency, prompt/output tokens, and cached tokens. It requires a reported cache hit for the repeat and append cases. It never flushes the server cache, so the initial request is not guaranteed to be cold. Prompt length is tokenizer-dependent; use `--repeats` to fit the configured context. Run on an otherwise idle server for timing comparisons. This smoke test does not replace numerical parity or acceptance-length regression tests.
 
+For the whole-prompt/no-Radix reference, restart the idle test server with the same models, capacity, and concurrency plus `PREFIX_CACHE=0 CHUNKED_PREFILL_SIZE=-1 TARGET_PREFILL_GRAPH=disabled`, then run:
+
+```bash
+python scripts/dmtp/test_prefix_reuse.py --base-url http://127.0.0.1:39532 --allow-no-cache
+```
+
+Keep `--repeats` and `--output-tokens` identical across runs. Use `CHUNKED_PREFILL_SIZE=4096 PREFIX_CACHE=0 TARGET_PREFILL_GRAPH=disabled` for a chunk-only ablation. This separates the original whole-prompt recipe, chunking alone, and the optimized cached pipeline; it does not treat their combined gains as a pure cache-only speedup.
+
 ## Reference Measurements
 
 ### Target Prefill Graph and Native KV-only
@@ -46,7 +54,19 @@ Qwen4-35B-A3B + DMTP, four NVIDIA L20X GPUs, TP4/BF16, 124,667 input tokens, 64 
 | Native KV-only | 364.63 ms | 286.00 ms | Cache-hit TTFT, median of 5 after 2 warmups; 21.6% lower |
 | Native KV-only | 2,809.54 ms | 2,764.13 ms | Cold TTFT, median of 5; 1.6% lower |
 
-The graph comparison did not use KV-only; the KV-only comparison kept Target Prefill graphs enabled on both sides. These are separate ablations, not a single multiplicative end-to-end speedup. In a separate 16-request multi-turn agent check without KV-only, Target graphs reduced average TTFT from 924 ms to 645 ms; subsequent turns averaged 527 ms versus 1,240 ms for the original no-cache recipe.
+The graph comparison did not use KV-only; the KV-only comparison kept Target Prefill graphs enabled on both sides. These are separate ablations, not a single multiplicative end-to-end speedup. A matching 124.7K whole-prompt/no-Radix measurement for the final KV-only recipe is not available in this report.
+
+### Whole-Prompt/No-Radix Multi-Turn Comparison
+
+The same 16 multi-turn agent requests were run with a 128K input / 64K output limit and natural EOS. This comparison predates KV-only:
+
+| Requests | Whole Prompt, No Radix | Chunk4096 + Radix | Chunk4096 + Radix + Target Graph |
+| :--- | ---: | ---: | ---: |
+| Four initial turns, average TTFT | 770 ms | 1,567 ms | 1,002 ms |
+| Twelve subsequent turns, average TTFT | 1,240 ms | 709 ms | 527 ms |
+| All sixteen requests, average TTFT | Not reported | 924 ms | 645 ms |
+
+Subsequent-turn TTFT was 57.5% lower than the whole-prompt/no-Radix baseline; cold initial turns remained slower. Do not add the separate KV-only improvement to these measurements as if the combined agent workload had been measured.
 
 KV-only matched complete eager persistent state byte-for-byte in 748 rank-level comparisons, covering full KV, compressed keys, and live ring state. Unowned ring dump rows are excluded from the ring comparison; full KV and compressed rows remain strict. This is a state-write equivalence check, not proof of identical end-to-end text or downstream task scores. Small BF16/MoE routing differences can change long generations.
 
