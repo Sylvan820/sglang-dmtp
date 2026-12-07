@@ -140,7 +140,8 @@ class NativeQSAMTP:
     def alloc_memory_pool(self, config, mapping, allocator):
         if mapping is None:
             raise ValueError("QSA MTP requires the Target's request row capacity")
-        if os.getenv("SGLANG_DMTP_QSA_PRIVATE_MAPPING", "0") != "1":
+        if (os.getenv("SGLANG_DMTP_QSA_PRIVATE_MAPPING", "0") != "1"
+                and self.owner.server_args.disable_radix_cache):
             self.private_mapping = None
             with scoped_config(**self.fields):
                 self.worker.alloc_memory_pool(memory_pool_config=config,
@@ -240,8 +241,10 @@ class NativeQSAMTP:
             raise ValueError("QSA MTP token/HC/slot rows are misaligned")
         if decode and not gpu_only and any(n > verify_width for n in lengths):
             raise ValueError("QSA continuation exceeds the accepted block width")
-        if not decode and any(prefixes):
-            raise ValueError("Only initial zero-prefix MTP prefill may use EXTEND")
+        if not decode and any(
+            p < 0 or p % self.profile.compress_ratio for p in prefixes
+        ):
+            raise ValueError("QSA MTP EXTEND prefixes must be compression-group aligned")
         device = tokens.device
         fused_prepare = prepared is not None or (decode and os.getenv('SGLANG_DMTP_QSA_FUSED_PREPARE', '0') == '1')
         if prepared is not None:
@@ -271,7 +274,9 @@ class NativeQSAMTP:
                 raise ValueError("Private QSA MTP append exceeds context capacity")
             locations = self._private_locations(req_indices, lens, positions)
             if not decode:
-                self._reset_private_ring(req_indices)
+                initial = torch.tensor(
+                    [p == 0 for p in prefixes], dtype=torch.bool, device=device)
+                self._reset_private_ring(req_indices[initial])
         cache_batch = decode and not gpu_only and os.getenv('SGLANG_DMTP_QSA_CACHED_BATCH', '0') == '1'
         totals_cpu = None if gpu_only else [p + n for p, n in zip(prefixes, lengths)]
         batch_fields = dict(

@@ -25,8 +25,17 @@ def validate_recipe(cfg, profile):
     for key in ("enable_lora", "enable_two_batch_overlap", "enable_unified_memory", "enable_dp_attention"):
         if cfg(key):
             raise ValueError(f"DMTP QSA has not validated {key}")
+    if (not cfg("disable_radix_cache")
+            and cfg("mamba_radix_cache_strategy") != "extra_buffer"):
+        raise ValueError("DMTP QSA prefix reuse requires Mamba extra_buffer checkpoints")
     if not cfg("disable_radix_cache"):
-        raise ValueError("DMTP QSA does not support prefix reuse")
+        if not cfg("language_model_only"):
+            raise ValueError("DMTP QSA HC prefix reconstruction currently supports text only")
+        for key in ("enable_hierarchical_cache", "enable_lmcache", "radix_cache_backend"):
+            if cfg(key):
+                raise ValueError(f"DMTP QSA HC sidecar does not support {key}")
+        if cfg("disaggregation_mode") != "null":
+            raise ValueError("DMTP QSA HC sidecar requires colocated execution")
     if not cfg("disable_overlap_schedule"):
         required = ("OVERLAP", "MTP_GRAPH", "TWO_DRAFT_GRAPHS", "BATCHED_STATE",
                     "FUSED_PREPARE", "DIRECT_PACK", "GPU_COMMIT", "FUSED_STATE_READ")
@@ -34,8 +43,14 @@ def validate_recipe(cfg, profile):
             raise ValueError("DMTP QSA overlap requires the GPU-owned two-graph state path")
         if os.getenv("SGLANG_DMTP_QSA_CACHED_BATCH", "0") == "1":
             raise ValueError("DMTP QSA overlap cannot cache mutable forward batches")
-    if cfg("chunked_prefill_size") != -1 or cfg("quantization") is not None:
-        raise ValueError("DMTP QSA requires full prompt prefill and unquantized weights")
+    if cfg("quantization") is not None:
+        raise ValueError("DMTP QSA requires unquantized weights")
+    chunk_size = cfg("chunked_prefill_size")
+    if chunk_size != -1 and (
+        chunk_size is None or chunk_size < cfg("page_size")
+        or chunk_size % cfg("page_size")
+    ):
+        raise ValueError("DMTP QSA prefill chunks must be whole KV pages")
     if cfg("speculative_draft_window_size") is not None:
         raise ValueError("DMTP QSA compact draft indices are not validated")
     capacity = cfg("max_running_requests")
@@ -67,6 +82,10 @@ class QSAController:
         self.head = worker.model_runner.model.lm_head
         self.native = NativeQSAMTP(worker)
         self.states = {}
+        # Request-owned continuation, not a reusable radix prefix. A slot is
+        # replaced only by a zero-prefix first chunk or its exact next chunk.
+        self.prefill_continuations = {}
+        self.target_hc_cache = None
         self.prepared_embeds = None
         self.graph_used = {}
         self.checked_target = set()
@@ -115,17 +134,85 @@ class QSAController:
             torch.cuda.current_stream().wait_event(self._commit_done_event)
             self._commit_pending = False
 
+    def _restore_native_prefix(self, batch, index, prefix, next_token):
+        if self.target_hc_cache is None or self.native.private_mapping is None:
+            raise ValueError("QSA prefix reconstruction needs HC and private native KV")
+        slot = int(batch.req_pool_indices[index])
+        mapping = self.worker.model_runner.req_to_token_pool.req_to_token
+        size = get_schedule().chunked_prefill_size
+        size = min(size, 4096) if size and size > 0 else 4096
+        chunks = 0
+        for start, tokens, hidden, locations in self.target_hc_cache.prefix_parts(
+            mapping, slot, prefix, next_token, size
+        ):
+            self.native.forward(
+                tokens=tokens, hc=hidden,
+                req_indices=batch.req_pool_indices[index:index+1],
+                locations=locations, prefixes=[start], lengths=[tokens.numel()],
+                decode=False, need_head=False,
+            )
+            chunks += 1
+        self.states.pop(slot, None)
+        self.prefill_continuations.pop(slot, None)
+        logger.info("DMTP_QSA_PREFIX_REBUILD slot=%d tokens=%d chunks=%d target_recomputed=0",
+                    slot, prefix, chunks)
+
     def prefill(self, batch, anchors, hc):
+        from sglang.srt.speculative.eagle_utils import _eagle_prefill_tail_tokens
+
         self.wait_commit()
         lengths = [int(n) for n in batch.extend_lens]
-        if any(batch.prefix_lens):
-            raise ValueError("DMTP QSA prefix reuse/chunked prefill is not supported")
+        prefixes = [int(n) for n in batch.prefix_lens]
+        slots = batch.req_pool_indices.tolist()
+        if len(lengths) != len(prefixes) or len(slots) != len(lengths):
+            raise ValueError("DMTP QSA prefill request metadata is misaligned")
+        if any(n < 1 for n in lengths) or any(
+            p < 0 or p % self.native.profile.compress_ratio for p in prefixes
+        ):
+            raise ValueError("DMTP QSA continuation must start at a QSA group boundary")
+        start = 0
+        for i, (slot, prefix, length) in enumerate(zip(slots, prefixes, lengths)):
+            previous = self.prefill_continuations.get(slot)
+            if prefix:
+                if previous is not None and previous[0] is batch.reqs[i]:
+                    if previous[1] != prefix:
+                        raise ValueError("DMTP QSA continuation length changed")
+                    torch._assert_async(
+                        batch.input_ids[start] == previous[2],
+                        "DMTP QSA continuation does not match the saved lookahead token",
+                    )
+                elif getattr(self, "target_hc_cache", None) is not None:
+                    self._restore_native_prefix(batch, i, prefix, batch.input_ids[start])
+                else:
+                    raise ValueError("DMTP QSA continuation has no matching request state")
+            else:
+                self.prefill_continuations.pop(slot, None)
+                self.states.pop(slot, None)
+            start += length
         hc = self._hc(hc, sum(lengths))
-        tokens = shifted_prompt(batch.input_ids, lengths, anchors)
+        cache = getattr(self, "target_hc_cache", None)
+        if cache is not None:
+            cache.store_prefill(batch.out_cache_loc, batch.input_ids, hc)
+        # Intermediate chunks consume the next real prompt token, not the
+        # target's sampled token, so each HC row keeps its trained +1 alignment.
+        tails = _eagle_prefill_tail_tokens(batch, anchors)
+        tokens = shifted_prompt(batch.input_ids, lengths, tails)
         head, _ = self.native.forward(tokens=tokens, hc=hc, req_indices=batch.req_pool_indices,
-            locations=batch.out_cache_loc, prefixes=[0]*len(lengths), lengths=lengths, decode=False)
-        for i, slot in enumerate(batch.req_pool_indices.tolist()):
-            self.states[slot] = PrefixState(batch.reqs[i], lengths[i], int(anchors[i]), head[i].clone())
+            locations=batch.out_cache_loc, prefixes=prefixes, lengths=lengths, decode=False)
+        for i, slot in enumerate(slots):
+            total = prefixes[i] + lengths[i]
+            nonfinal = (
+                batch.chunked_req_next_prompt_token is not None
+                and batch.reqs[i] is batch.chunked_req
+            )
+            if nonfinal:
+                self.prefill_continuations[slot] = (
+                    batch.reqs[i], total, tails[i].clone())
+                self.states.pop(slot, None)
+            else:
+                self.prefill_continuations.pop(slot, None)
+                self.states[slot] = PrefixState(
+                    batch.reqs[i], total, int(anchors[i]), head[i].clone())
 
     def _expected_slot_tensor(self, slots, device):
         if not getattr(self, 'reuse_slot_ids', False):
@@ -311,6 +398,9 @@ class QSAController:
             raise RuntimeError("DMTP QSA decode must replay both Target and DF graphs")
         bs, width = candidates.shape
         hc = self._hc(hc, bs * width).view(bs, width, -1)
+        if self.target_hc_cache is not None:
+            self.target_hc_cache.store_verify(
+                locations, candidates, hc, accept_len + 1)
         direct_pack = getattr(self, 'direct_pack', False)
         gpu_commit = getattr(self, 'gpu_commit', False)
         if gpu_commit:
@@ -426,6 +516,18 @@ class QSAMTPWorker(DFlashWorkerV2):
     def alloc_memory_pool(self, memory_pool_config=None, req_to_token_pool=None, token_to_kv_pool_allocator=None):
         super().alloc_memory_pool(memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator)
         self._dmtp_controller.native.alloc_memory_pool(memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator)
+        if not self.server_args.disable_radix_cache:
+            from sglang.srt.speculative.dmtp_qsa_prefix_cache import TargetHCCache
+
+            pool = self.model_runner.token_to_kv_pool
+            layer = next(iter(pool.full_attention_layer_id_mapping))
+            rows = pool.layer_router.read(layer).key().shape[0]
+            model = self.model_runner.model.model
+            cache = TargetHCCache(rows, model.hc_count * model.hidden_size,
+                                  dtype=self.model_runner.dtype, device=self.device)
+            self._dmtp_controller.target_hc_cache = cache
+            logger.info("DMTP_QSA_TARGET_HC_CACHE rows=%d bytes=%d "
+                        "native_prefix_mode=private_rebuild", rows, cache.nbytes)
         if self._dmtp_controller.batched_state:
             from sglang.srt.speculative.dmtp_qsa_state import PrefetchedT1State
             self._dmtp_controller.state_bank = PrefetchedT1State(req_to_token_pool.req_to_token.shape[0])
