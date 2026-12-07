@@ -16,6 +16,16 @@ Chunks must contain whole KV pages. Prefix reuse requires `extra_buffer` Mamba c
 
 Target and DFlash2 reuse cached radix pages. Native MTP rebuilds its request-private prefix KV from a Target HC sidecar in bounded chunks. It does not overwrite shared pages, and the last reconstructed row uses the new successor token. This remains O(prefix) MTP work, not zero recomputation. Intermediate prefill chunks use the next actual prompt token for the shifted MTP input.
 
+## Test Example
+
+With the server running, send an initial request, an identical repeat, and a request with an appended suffix:
+
+```bash
+python scripts/dmtp/test_prefix_reuse.py --base-url http://127.0.0.1:39532
+```
+
+The script prints client-observed streaming TTFT, end-to-end latency, prompt/output tokens, and cached tokens. It requires a reported cache hit for the repeat and append cases. It never flushes the server cache, so the initial request is not guaranteed to be cold. Prompt length is tokenizer-dependent; use `--repeats` to fit the configured context. Run on an otherwise idle server for timing comparisons. This smoke test does not replace numerical parity or acceptance-length regression tests.
+
 ## Reference Measurements
 
 The December 7 isolated implementation used Qwen4-35B-A3B + DMTP on four NVIDIA L20X GPUs, TP4, BF16, spec-v2, overlap, decode CUDA Graphs, block verification, and 4,096-token chunks. Input length was 34,331 tokens. These are the isolated implementation's measurements, not a new benchmark of this public port.
