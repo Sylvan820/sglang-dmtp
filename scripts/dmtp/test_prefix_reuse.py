@@ -64,6 +64,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=2000)
     parser.add_argument("--output-tokens", type=int, default=64)
     parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument(
+        "--allow-no-cache",
+        action="store_true",
+        help="Report the same requests against a no-Radix baseline without requiring hits",
+    )
     args = parser.parse_args()
     if args.repeats < 1 or args.output_tokens < 1:
         parser.error("repeats and output-tokens must be positive")
@@ -79,7 +84,11 @@ def main():
     ):
         result = generate(args.base_url, text, args.output_tokens, args.timeout)
         print(json.dumps({"case": name, **result}), flush=True)
-        if name != "initial" and not result.get("cached_tokens"):
+        if (
+            not args.allow_no_cache
+            and name != "initial"
+            and not result.get("cached_tokens")
+        ):
             raise RuntimeError(
                 "No prefix cache hit reported; check the server configuration"
             )
