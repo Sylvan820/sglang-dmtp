@@ -160,7 +160,7 @@ class QSATest(unittest.TestCase):
         native.fields = {}
         native.runner = SimpleNamespace(token_to_kv_pool=object())
         native.owner = SimpleNamespace(
-            server_args=SimpleNamespace(page_size=64),
+            server_args=SimpleNamespace(page_size=64, disable_radix_cache=True),
             model_runner=SimpleNamespace(token_to_kv_pool=object()),
             draft_model_runner=SimpleNamespace(token_to_kv_pool=object()),
         )
@@ -616,6 +616,7 @@ class QSATest(unittest.TestCase):
             c = QSAController.__new__(QSAController)
             c.two_graphs = False
             c.batched_state = False
+            c.target_hc_cache = None
             candidates = torch.arange(bs * 8).view(bs, 8)
             hc = torch.arange(bs * 8 * 4).view(bs, 8, 4).float()
             slots = torch.arange(bs * 8).view(bs, 8) + 64
@@ -780,6 +781,7 @@ class QSATest(unittest.TestCase):
             enable_dp_attention=False,
             disable_overlap_schedule=True,
             disable_radix_cache=True,
+            mamba_radix_cache_strategy="no_buffer",
             chunked_prefill_size=-1,
             quantization=None,
             speculative_draft_window_size=None,
@@ -794,7 +796,7 @@ class QSATest(unittest.TestCase):
             ("enable_lora", True),
             ("disable_overlap_schedule", False),
             ("disable_radix_cache", False),
-            ("chunked_prefill_size", 2048),
+            ("chunked_prefill_size", 65),
             ("quantization", "fp8"),
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):

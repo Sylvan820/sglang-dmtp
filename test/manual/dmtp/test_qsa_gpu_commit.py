@@ -22,6 +22,7 @@ class NoReadTensor(torch.Tensor):
 class GPUCommitTest(unittest.TestCase):
     def test_controller_does_not_read_acceptance_back(self):
         c = QSAController.__new__(QSAController)
+        c.target_hc_cache = None
         c.direct_pack = c.gpu_commit = c.gpu_request_state = c.batched_state = (
             c.two_graphs
         ) = True
