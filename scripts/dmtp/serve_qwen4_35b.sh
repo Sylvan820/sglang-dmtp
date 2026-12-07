@@ -6,7 +6,7 @@ set -euo pipefail
 PYTHON="${PYTHON:-python}"
 TP_SIZE="${TP_SIZE:-4}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-32}"
-PREFIX_CACHE="${PREFIX_CACHE:-0}"
+PREFIX_CACHE="${PREFIX_CACHE:-1}"
 CACHE_ARGS=(--mamba-radix-cache-strategy no_buffer --disable-radix-cache)
 if [[ "$PREFIX_CACHE" == 1 ]]; then
     CACHE_ARGS=(--mamba-radix-cache-strategy extra_buffer)
@@ -44,9 +44,10 @@ exec "$PYTHON" -m sglang.launch_server \
     --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}" \
     --mem-fraction-static "${MEM_FRACTION_STATIC:-0.90}" \
     "${CACHE_ARGS[@]}" \
-    --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:--1}" \
+    --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-4096}" \
     --cuda-graph-backend-decode full \
-    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-backend-prefill "${TARGET_PREFILL_GRAPH:-breakable}" \
+    --cuda-graph-bs-prefill "${PREFILL_GRAPH_TOKENS:-4096}" \
     --cuda-graph-bs-decode "${GRAPH_BATCHES[@]}" \
     --disable-cuda-graph-padding \
     --speculative-algorithm DFLASH \

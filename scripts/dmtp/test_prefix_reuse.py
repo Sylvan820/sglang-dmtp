@@ -67,7 +67,10 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1 or args.output_tokens < 1:
         parser.error("repeats and output-tokens must be positive")
-    prefix = "The archive contains records of experiments and their outcomes.\n" * args.repeats
+    prefix = (
+        "The archive contains records of experiments and their outcomes.\n"
+        * args.repeats
+    )
     prompt = prefix + "Summarize the archive and propose the next experiment.\n"
     for name, text in (
         ("initial", prompt),
@@ -77,7 +80,9 @@ def main():
         result = generate(args.base_url, text, args.output_tokens, args.timeout)
         print(json.dumps({"case": name, **result}), flush=True)
         if name != "initial" and not result.get("cached_tokens"):
-            raise RuntimeError("No prefix cache hit reported; check the server configuration")
+            raise RuntimeError(
+                "No prefix cache hit reported; check the server configuration"
+            )
 
 
 if __name__ == "__main__":
