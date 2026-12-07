@@ -14,6 +14,7 @@ This is a DMTP-enabled SGLang fork, supporting dense FA3 inference for Qwen3.6-2
 
 ## News
 
+- **December 7, 2026:** Added opt-in chunked prefill and conservative Radix Cache reuse for Qwen4 HC/QSA DMTP. In a 34K-input TP4 benchmark, repeated-prefix TTFT decreased from 556 ms to 197 ms; cold chunked requests were slower. See [benchmark details and memory costs](docs/dmtp/chunked_radix.md).
 - **December 4, 2026:** Released [Qwen4-35B-A3B-DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) and added native Qwen4 HC/QSA inference, low-rank T1 conditioning, and optimized MTP/draft CUDA Graph execution. The checkpoint is trained on CPT data covering agent, vision-language, and long-context tasks, and can be further fine-tuned on coding data.
 
 ## Method
