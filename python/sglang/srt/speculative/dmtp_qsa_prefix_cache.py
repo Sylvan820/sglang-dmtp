@@ -12,12 +12,24 @@ import triton.language as tl
 
 @triton.jit
 def _store_verified(
-    HC, TOKENS, LOC, COUNTS, CACHE, IDS, VALID,
-    WIDTH: tl.constexpr, H: tl.constexpr,
-    H0: tl.constexpr, H1: tl.constexpr, H2: tl.constexpr,
-    T0: tl.constexpr, T1: tl.constexpr,
-    L0: tl.constexpr, L1: tl.constexpr,
-    C0: tl.constexpr, BLOCK: tl.constexpr,
+    HC,
+    TOKENS,
+    LOC,
+    COUNTS,
+    CACHE,
+    IDS,
+    VALID,
+    WIDTH: tl.constexpr,
+    H: tl.constexpr,
+    H0: tl.constexpr,
+    H1: tl.constexpr,
+    H2: tl.constexpr,
+    T0: tl.constexpr,
+    T1: tl.constexpr,
+    L0: tl.constexpr,
+    L1: tl.constexpr,
+    C0: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     request, column = row // WIDTH, row % WIDTH
@@ -27,7 +39,8 @@ def _store_verified(
     dim = tile * BLOCK + tl.arange(0, BLOCK)
     values = tl.load(
         HC + request * H0 + column * H1 + dim * H2,
-        active & (dim < H), other=0,
+        active & (dim < H),
+        other=0,
     )
     tl.store(CACHE + slot * H + dim, values, active & (dim < H))
     if tile == 0:
@@ -44,12 +57,14 @@ class TargetHCCache:
 
     @property
     def nbytes(self):
-        return sum(t.numel() * t.element_size()
-                   for t in (self.hidden, self.tokens, self.valid))
+        return sum(
+            t.numel() * t.element_size() for t in (self.hidden, self.tokens, self.valid)
+        )
 
     def store_prefill(self, locations, tokens, hidden):
         if locations.numel() != tokens.numel() or hidden.shape != (
-            tokens.numel(), self.hidden.shape[1]
+            tokens.numel(),
+            self.hidden.shape[1],
         ):
             raise ValueError("Target HC prefill rows are misaligned")
         locations = locations.long()
@@ -58,9 +73,12 @@ class TargetHCCache:
         self.valid.index_fill_(0, locations, True)
 
     def store_verify(self, locations, tokens, hidden, counts):
-        if (tokens.ndim != 2 or locations.shape != tokens.shape
-                or hidden.shape != (*tokens.shape, self.hidden.shape[1])
-                or counts.shape != (tokens.shape[0],)):
+        if (
+            tokens.ndim != 2
+            or locations.shape != tokens.shape
+            or hidden.shape != (*tokens.shape, self.hidden.shape[1])
+            or counts.shape != (tokens.shape[0],)
+        ):
             raise ValueError("Target HC accepted rows are misaligned")
         torch._assert_async(
             ((counts >= 1) & (counts <= tokens.shape[1])).all(),
@@ -71,9 +89,20 @@ class TargetHCCache:
             self.store_prefill(locations[accepted], tokens[accepted], hidden[accepted])
             return
         _store_verified[(tokens.numel(), triton.cdiv(hidden.shape[-1], 256))](
-            hidden, tokens, locations, counts, self.hidden, self.tokens, self.valid,
-            tokens.shape[1], hidden.shape[-1], *hidden.stride(),
-            *tokens.stride(), *locations.stride(), counts.stride(0), 256,
+            hidden,
+            tokens,
+            locations,
+            counts,
+            self.hidden,
+            self.tokens,
+            self.valid,
+            tokens.shape[1],
+            hidden.shape[-1],
+            *hidden.stride(),
+            *tokens.stride(),
+            *locations.stride(),
+            counts.stride(0),
+            256,
         )
 
     def prefix_parts(self, mapping, request_slot, prefix, next_token, chunk_size):
@@ -85,12 +114,13 @@ class TargetHCCache:
         if prefix <= 0 or prefix % 4 or chunk_size <= 0 or chunk_size % 4:
             raise ValueError("QSA prefix reconstruction needs aligned positive lengths")
         slots = mapping[request_slot, :prefix].long()
-        torch._assert_async(self.valid[slots].all(),
-                            "Radix prefix has no matching Target HC sidecar")
+        torch._assert_async(
+            self.valid[slots].all(), "Radix prefix has no matching Target HC sidecar"
+        )
         for start in range(0, prefix, chunk_size):
             end = min(start + chunk_size, prefix)
             locations = slots[start:end]
-            successors = self.tokens[slots[start+1:min(end+1, prefix)]]
+            successors = self.tokens[slots[start + 1 : min(end + 1, prefix)]]
             if end == prefix:
                 successors = torch.cat((successors, next_token.reshape(1).long()))
             yield start, successors, self.hidden[locations], locations
