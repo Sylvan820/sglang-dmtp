@@ -1,13 +1,13 @@
 # Chunked Prefill and Prefix Reuse
 
-Qwen4 HC/QSA DMTP supports chunked prefill and conservative Radix Cache reuse while retaining spec-v2, overlap scheduling, block verification, and decode CUDA Graphs. The existing full-prefill, no-cache launcher defaults remain unchanged.
+Qwen4 HC/QSA DMTP supports chunked prefill and conservative Radix Cache reuse while retaining spec-v2, overlap scheduling, block verification, and decode CUDA Graphs. The Qwen4 launcher enables 4,096-token chunks, Radix Cache, and Target Breakable Prefill graphs by default. Native MTP prefill stays eager and uses KV-only when eligible.
 
 ## Launch
 
 ```bash
 TARGET_MODEL=/path/to/Qwen4-35B-A3B \
 DRAFT_MODEL=/path/to/Qwen4-35B-A3B-DMTP \
-PREFIX_CACHE=1 CHUNKED_PREFILL_SIZE=4096 \
+PREFIX_CACHE=1 CHUNKED_PREFILL_SIZE=4096 TARGET_PREFILL_GRAPH=breakable \
 TP_SIZE=4 CONTEXT_LENGTH=65536 MAX_TOTAL_TOKENS=131072 \
 bash scripts/dmtp/serve_qwen4_35b.sh
 ```
@@ -15,6 +15,12 @@ bash scripts/dmtp/serve_qwen4_35b.sh
 Chunks must contain whole KV pages. Prefix reuse requires `extra_buffer` Mamba checkpoints, text-only colocated execution, and unquantized weights. Hierarchical cache, LMCache, and alternative radix backends are not supported by the HC sidecar. Budget additional memory before increasing KV capacity; the example is not a guarantee of fit on every GPU.
 
 Target and DFlash2 reuse cached radix pages. Native MTP rebuilds its request-private prefix KV from a Target HC sidecar in bounded chunks. It does not overwrite shared pages, and the last reconstructed row uses the new successor token. This remains O(prefix) MTP work, not zero recomputation. Intermediate prefill chunks use the next actual prompt token for the shifted MTP input.
+
+The Target captures the 4,096-token prefill bucket. Native MTP prefill never captures a graph: for a supported single-layer QSA MTP, intermediate chunks and prefix-rebuild chunks only compute the trained input fusion, HC read, full-shaped projections, RoPE, KV writes, and compressed-index/ring updates. They skip attention queries, output projection, and MoE work whose output has no consumer. Final chunks and batches containing a final request retain the complete eager forward. Unsupported layouts fall back to the full path.
+
+The runtime checks the first KV-only call for each batch/row/prefix shape against complete eager state writes. Set `SGLANG_DMTP_QSA_CHECK_ALL=1` to check every call during diagnosis; this adds reference-computation overhead and should not be used for timing. Native decode/MTP graphs remain enabled independently of Native prefill.
+
+To compare with the old full-prefill recipe, launch a separate idle server with `PREFIX_CACHE=0 CHUNKED_PREFILL_SIZE=-1 TARGET_PREFILL_GRAPH=disabled`. Keep model, input, sampling, and output budget identical. Increasing a prefill bucket or context capacity requires separate memory and correctness validation.
 
 ## Test Example
 
@@ -28,7 +34,27 @@ The script prints client-observed streaming TTFT, end-to-end latency, prompt/out
 
 ## Reference Measurements
 
-The December 7 isolated implementation used Qwen4-35B-A3B + DMTP on four NVIDIA L20X GPUs, TP4, BF16, spec-v2, overlap, decode CUDA Graphs, block verification, and 4,096-token chunks. Input length was 34,331 tokens. These are the isolated implementation's measurements, not a new benchmark of this public port.
+### Target Prefill Graph and Native KV-only
+
+Qwen4-35B-A3B + DMTP, four NVIDIA L20X GPUs, TP4/BF16, 124,667 input tokens, 64 output tokens, Radix + 4,096-token chunks. These are isolated implementation measurements from December 7, not new GPU measurements of this public port.
+
+| Optimization | Before | After | Measurement |
+| :--- | ---: | ---: | :--- |
+| Target Breakable Prefill graph | 4,321 ms | 2,843 ms | Cold TTFT, median of 3 after 2 warmups; 34.2% lower |
+| Native KV-only | 213.58 ms | 99.60 ms | Profiled Native MTP cold-prefill time |
+| Native KV-only | 205.51 ms | 96.18 ms | Profiled Native MTP prefix reconstruction; 2.14x faster |
+| Native KV-only | 364.63 ms | 286.00 ms | Cache-hit TTFT, median of 5 after 2 warmups; 21.6% lower |
+| Native KV-only | 2,809.54 ms | 2,764.13 ms | Cold TTFT, median of 5; 1.6% lower |
+
+The graph comparison did not use KV-only; the KV-only comparison kept Target Prefill graphs enabled on both sides. These are separate ablations, not a single multiplicative end-to-end speedup. In a separate 16-request multi-turn agent check without KV-only, Target graphs reduced average TTFT from 924 ms to 645 ms; subsequent turns averaged 527 ms versus 1,240 ms for the original no-cache recipe.
+
+KV-only matched complete eager persistent state byte-for-byte in 748 rank-level comparisons, covering full KV, compressed keys, and live ring state. Unowned ring dump rows are excluded from the ring comparison; full KV and compressed rows remain strict. This is a state-write equivalence check, not proof of identical end-to-end text or downstream task scores. Small BF16/MoE routing differences can change long generations.
+
+Target Prefill graph capture took about 10 seconds at startup and added about 1.51 GB per GPU in the measured configuration. HC sidecar memory was approximately 2 GiB/GPU at 131K token capacity, or 4 GiB/GPU at 262K, excluding Native private KV and GDN checkpoints. Native MTP prefill graph capture is disabled. Only Qwen4-35B-A3B TP4 text-only colocated execution was measured; 120B, multimodal serving, PD separation, and production-scale preemption remain unvalidated.
+
+### Earlier Chunked/Radix Baseline
+
+The earlier isolated implementation used the same model/hardware, spec-v2, overlap, decode CUDA Graphs, block verification, and 4,096-token chunks, but no Target Prefill graph or Native KV-only. Input length was 34,331 tokens.
 
 64-token outputs, median of three runs:
 
