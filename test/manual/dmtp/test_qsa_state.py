@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
 from sglang.srt.speculative.dmtp_qsa_state import PrefetchedT1State
 
 
@@ -263,6 +264,7 @@ class StateTest(unittest.TestCase):
         from sglang.srt.speculative.dmtp_qsa_worker import QSAMTPWorker
 
         worker = QSAMTPWorker.__new__(QSAMTPWorker)
+        worker.server_args = SimpleNamespace(disable_radix_cache=True)
         worker.req_to_token_pool = None
         worker._dmtp_controller = SimpleNamespace(batched_state=True, native=Mock())
         mapping = SimpleNamespace(req_to_token=torch.zeros(41, 8, dtype=torch.int32))

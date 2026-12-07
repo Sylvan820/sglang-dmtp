@@ -453,7 +453,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
         )
         if is_breakable_eagle_draft:
-            self.capture_hidden_mode = CaptureHiddenMode.LAST
+            # DMTP's private MTP skips its unused LM head and consumes all
+            # normalized rows. LAST would silently veto every live FULL batch.
+            self.capture_hidden_mode = (
+                CaptureHiddenMode.FULL
+                if getattr(model_runner.model, "_dmtp_qsa_normalized_output", False)
+                else CaptureHiddenMode.LAST
+            )
         elif (is_eagle and not model_runner.is_draft_worker) or (
             model_runner.spec_algorithm.is_dflash_family()
         ):
@@ -479,7 +485,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_size=input_embeds_hidden_size,
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            # Qwen MTP's transformer receives the fused HC stream even in
+            # text-only mode. Capturing token lookup instead drops that input.
+            enable_input_embeds=(
+                self.is_multimodal
+                or self._use_draft_input_embeds
+                or self._qwen_bcg_mtp_draft
+            ),
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
             hc_hidden_size=getattr(
@@ -514,7 +526,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            register_input_embeds=(
+                self.is_multimodal
+                or self._use_draft_input_embeds
+                or self._qwen_bcg_mtp_draft
+            ),
             source=self.buffers,
         )
 
@@ -2294,12 +2310,28 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
             # Replay cannot repeat the model's Python assignment of HC state.
+            if getattr(self.layer_model, "_dmtp_capture_hc", False):
+                # DFlash aux rows and the native MTP's full HC bundle are
+                # different outputs. Keep the graph-owned HC tensor alive and
+                # restore it on replay, even after another graph was captured.
+                return (
+                    output,
+                    self.layer_model.last_hc_hidden_states,
+                    self.layer_model.last_dmtp_hc,
+                )
             return output, self.layer_model.last_hc_hidden_states
         return output
 
     def _restore_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
-            output, self.layer_model.last_hc_hidden_states = output
+            if getattr(self.layer_model, "_dmtp_capture_hc", False):
+                (
+                    output,
+                    self.layer_model.last_hc_hidden_states,
+                    self.layer_model.last_dmtp_hc,
+                ) = output
+            else:
+                output, self.layer_model.last_hc_hidden_states = output
         return output
 
     def _execute_body_capture(
@@ -2427,6 +2459,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=(
                 output.hidden_states[: self.raw_num_tokens]
                 if output.hidden_states is not None
+                else None
+            ),
+            dmtp_target_hc=(
+                output.dmtp_target_hc[: self.raw_num_tokens]
+                if output.dmtp_target_hc is not None
                 else None
             ),
             last_hidden_states=(

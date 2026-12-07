@@ -14,6 +14,7 @@ This is a DMTP-enabled SGLang fork, supporting dense FA3 inference for Qwen3.6-2
 
 ## News
 
+- **December 7, 2026:** Qwen4 DMTP now supports chunked prefill, Radix Cache, Target Prefill CUDA Graphs, and Native MTP KV-only prefill. See the [inference guide and benchmarks](docs/dmtp/chunked_radix.md).
 - **December 4, 2026:** Released [Qwen4-35B-A3B-DMTP](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) and added native Qwen4 HC/QSA inference, low-rank T1 conditioning, and optimized MTP/draft CUDA Graph execution. The checkpoint is trained on CPT data covering agent, vision-language, and long-context tasks, and can be further fine-tuned on coding data.
 
 ## Method
@@ -73,7 +74,7 @@ TP_SIZE=4 MAX_RUNNING_REQUESTS=32 PORT=39532 \
 bash ./scripts/dmtp/serve_qwen4_35b.sh
 ```
 
-This path uses the checkpoint's HC features, mixed attention windows, consecutive masks, and rank-256 linear T1 residual. The launcher reads the proposal layout from the draft config; it does not rewrite the checkpoint. Decode CUDA Graphs and the fused MTP/draft pipeline are enabled, while prefill remains eager. Adjust context and KV capacity for available GPU memory. The example serves text; it does not claim multimodal serving validation.
+This path uses the checkpoint's HC features, mixed attention windows, consecutive masks, and rank-256 linear T1 residual. The launcher reads the proposal layout from the draft config; it does not rewrite the checkpoint. It enables 4,096-token chunked prefill, Radix Cache with Mamba `extra_buffer`, Target Breakable Prefill CUDA Graphs, and decode/MTP graphs with overlap. Native MTP prefill stays eager: eligible intermediate and prefix-rebuild chunks use KV-only; final chunks use a full forward. Adjust context and KV capacity for available GPU memory, including HC-cache and graph overhead. See the [prefix-reuse smoke test](docs/dmtp/chunked_radix.md#test-example). This example serves text; multimodal serving is not validated.
 
 ### Qwen3.8-27B: Dense FA3, Low-Rank Linear Residual
 
@@ -144,7 +145,7 @@ The response includes generated text and request metadata. Both launchers bind t
 - **Proposal layout:** `--speculative-num-draft-tokens 8` is the runtime's eight-slot layout for seven proposals: one from MTP and six from DFlash. It does not request eight new candidate tokens.
 - **Tensor parallelism:** set `TP_SIZE` for the available GPUs and a model-compatible partition. The examples are reference configurations, not a guarantee that every TP size has been validated.
 - **Context and memory:** `CONTEXT_LENGTH` includes the prompt and generated tokens. Increase it only when GPU/KV capacity permits. The QSA launcher also accepts `MAX_TOTAL_TOKENS`; the dense launcher has its own fixed KV budget.
-- **CUDA Graphs:** the launchers already enable the appropriate decode/MTP graph path. Prefill remains eager. Keep the architecture-specific flags together rather than mixing settings from the two scripts.
+- **CUDA Graphs:** the launchers enable the appropriate decode/MTP graph path. The Qwen4 launcher also enables Target Breakable Prefill graphs; Native MTP prefill stays eager. Keep the architecture-specific flags together rather than mixing settings from the scripts.
 - **Startup failures:** check that `sglang.__file__` points to this checkout, the target includes MTP, the correct draft is selected, and the required attention/selector kernels are installed. For memory errors, reduce context or KV capacity to match the hardware.
 
 Validate output correctness and performance on the exact hardware, checkpoint, and serving configuration before deployment.

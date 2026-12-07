@@ -6,6 +6,14 @@ set -euo pipefail
 PYTHON="${PYTHON:-python}"
 TP_SIZE="${TP_SIZE:-4}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-32}"
+PREFIX_CACHE="${PREFIX_CACHE:-1}"
+CACHE_ARGS=(--mamba-radix-cache-strategy no_buffer --disable-radix-cache)
+if [[ "$PREFIX_CACHE" == 1 ]]; then
+    CACHE_ARGS=(--mamba-radix-cache-strategy extra_buffer)
+elif [[ "$PREFIX_CACHE" != 0 ]]; then
+    printf 'PREFIX_CACHE must be 0 or 1\n' >&2
+    exit 1
+fi
 VERIFY_SLOTS="$($PYTHON -c 'import json,sys; c=json.load(open(sys.argv[1])); d=c.get("dflash_config",{}); print(int(d.get("total_proposal_token_count",8)))' "$DRAFT_MODEL/config.json")"
 if [[ "$VERIFY_SLOTS" != 8 && "$VERIFY_SLOTS" != 9 ]]; then
     printf 'Unsupported DMTP verification width: %s\n' "$VERIFY_SLOTS" >&2
@@ -35,10 +43,11 @@ exec "$PYTHON" -m sglang.launch_server \
     --context-length "${CONTEXT_LENGTH:-8192}" \
     --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}" \
     --mem-fraction-static "${MEM_FRACTION_STATIC:-0.90}" \
-    --mamba-radix-cache-strategy no_buffer --disable-radix-cache \
-    --chunked-prefill-size -1 \
+    "${CACHE_ARGS[@]}" \
+    --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-4096}" \
     --cuda-graph-backend-decode full \
-    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-backend-prefill "${TARGET_PREFILL_GRAPH:-breakable}" \
+    --cuda-graph-bs-prefill "${PREFILL_GRAPH_TOKENS:-4096}" \
     --cuda-graph-bs-decode "${GRAPH_BATCHES[@]}" \
     --disable-cuda-graph-padding \
     --speculative-algorithm DFLASH \
