@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.speculative.dmtp_qsa_contract import (
     T1Conditioner,
     committed_inputs,
@@ -394,6 +395,8 @@ class QSATest(unittest.TestCase):
         native = NativeQSAMTP.__new__(NativeQSAMTP)
         native.fields = {}
         native.graph = None
+        native.kv_only_prefill = False
+        native.runner = SimpleNamespace(prefill_cuda_graph_runner=None)
         native.worker = SimpleNamespace(
             init_cuda_graphs=lambda **kwargs: calls.append(kwargs)
         )
@@ -444,7 +447,9 @@ class QSATest(unittest.TestCase):
                 )
 
             native.runner = SimpleNamespace(
-                runner_ids=SimpleNamespace(plan=plan), forward=forward
+                runner_ids=SimpleNamespace(plan=plan),
+                forward=forward,
+                prefill_cuda_graph_runner=None,
             )
             with patch(
                 "sglang.srt.speculative.dmtp_qsa_native.scoped_config",

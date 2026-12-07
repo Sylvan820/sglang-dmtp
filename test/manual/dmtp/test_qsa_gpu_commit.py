@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import torch
+
 from sglang.srt.speculative.dmtp_qsa_native import NativeQSAMTP
 from sglang.srt.speculative.dmtp_qsa_state import PrefetchedT1State
 from sglang.srt.speculative.dmtp_qsa_worker import PrefixState, QSAController

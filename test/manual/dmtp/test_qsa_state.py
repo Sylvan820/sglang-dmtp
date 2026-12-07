@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
 from sglang.srt.speculative.dmtp_qsa_state import PrefetchedT1State
 
 
