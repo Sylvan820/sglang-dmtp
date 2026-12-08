@@ -18,7 +18,7 @@ Target and DFlash2 reuse cached radix pages. Native MTP rebuilds its request-pri
 
 The Target captures the 4,096-token prefill bucket. Native MTP prefill never captures a graph: for a supported single-layer QSA MTP, intermediate chunks and prefix-rebuild chunks only compute the trained input fusion, HC read, full-shaped projections, RoPE, KV writes, and compressed-index/ring updates. They skip attention queries, output projection, and MoE work whose output has no consumer. Final chunks and batches containing a final request retain the complete eager forward. Unsupported layouts fall back to the full path.
 
-The runtime checks the first KV-only call for each batch/row/prefix shape against complete eager state writes. Set `SGLANG_DMTP_QSA_CHECK_ALL=1` to check every call during diagnosis; this adds reference-computation overhead and should not be used for timing. Native decode/MTP graphs remain enabled independently of Native prefill.
+Parity checks are opt-in. Set `SGLANG_DMTP_QSA_PARITY_CHECK=1` to check the first batch/row/prefix shape against eager state writes; `SGLANG_DMTP_QSA_CHECK_ALL=1` or `SGLANG_DMTP_QSA_RECHECK_ALL=1` forces repeated checks. By default no parity snapshots or reference forwards run, including on first requests, and async commit does not wait for a parity warmup. Diagnostics add overhead and should not be enabled for timing. Native decode/MTP graphs remain enabled independently of Native prefill. FP8 snapshots use aliasing byte views, preserving all encodings and non-contiguous storage without numeric conversion.
 
 To compare with the old full-prefill recipe, launch a separate idle server with `PREFIX_CACHE=0 CHUNKED_PREFILL_SIZE=-1 TARGET_PREFILL_GRAPH=disabled`. Keep model, input, sampling, and output budget identical. Increasing a prefill bucket or context capacity requires separate memory and correctness validation.
 
@@ -41,6 +41,12 @@ python scripts/dmtp/test_prefix_reuse.py --base-url http://127.0.0.1:39532 --all
 Keep `--repeats` and `--output-tokens` identical across runs. Use `CHUNKED_PREFILL_SIZE=4096 PREFIX_CACHE=0 TARGET_PREFILL_GRAPH=disabled` for a chunk-only ablation. This separates the original whole-prompt recipe, chunking alone, and the optimized cached pipeline; it does not treat their combined gains as a pure cache-only speedup.
 
 ## Reference Measurements
+
+### December 8: FP8 Snapshots and Opt-In Parity
+
+Pool snapshots, restore, and strict assertions now access one-byte floating tensors through aliasing `uint8` views. This preserves all FP8 bit patterns and non-contiguous storage without numerical conversion. First-shape parity checks are disabled by default; enable `SGLANG_DMTP_QSA_PARITY_CHECK=1` for diagnosis, or `CHECK_ALL` / `RECHECK_ALL` for repeated checks. Normal asynchronous commit no longer waits for a parity pass when diagnostics are disabled.
+
+The isolated source report verified CPU tests in both parity modes, CUDA FP8 tests covering all 256 encodings, and three TP1 FP8-indexer serving smokes (parity on, guarded off, and unset default), each with nine requests. Repeat/append reused 8,192 tokens, and the off/default paths made no parity-only calls. These are correctness checks, not new latency benchmarks or full downstream quality evaluation; they do not establish B32 GPU or all-model validation.
 
 ### Target Prefill Graph and Native KV-only
 
