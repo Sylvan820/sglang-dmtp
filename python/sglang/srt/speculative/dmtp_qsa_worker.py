@@ -490,7 +490,14 @@ class QSAController:
                     "DMTP two-graph selector requires the DF parent graph"
                 )
             bs = hidden.shape[0]
-            need_check = bs not in self.df_checked
+            need_check = (
+                (
+                    os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK", "0") == "1"
+                    and bs not in self.df_checked
+                )
+                or os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") == "1"
+                or os.getenv("SGLANG_DMTP_QSA_RECHECK_ALL") == "1"
+            )
             rest, ids, q = self.df_tail.read(bs, clone=need_check)
             if need_check:
                 reference = self.df_tail.forward(
@@ -524,8 +531,13 @@ class QSAController:
             and self.batched_state
             and getattr(self, "gpu_commit", False)
             and graph is not None
-            and bs in graph.checked
+            # Production has no parity warmup; debug checks stay synchronous.
+            and (
+                os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK", "0") != "1"
+                or bs in graph.checked
+            )
             and os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") != "1"
+            and os.getenv("SGLANG_DMTP_QSA_RECHECK_ALL") != "1"
             and candidates.is_cuda
         )
         if not can_overlap:
@@ -660,7 +672,11 @@ class QSAController:
                     self.mtp_tail.temperatures[i].clone(),
                     self.mtp_tail.greedy_mask[i].clone(),
                 )
-        if bs not in self.checked_target:
+        if bs not in self.checked_target and (
+            os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK", "0") == "1"
+            or os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") == "1"
+            or os.getenv("SGLANG_DMTP_QSA_RECHECK_ALL") == "1"
+        ):
             logger.info(
                 "DMTP_QSA_EXECUTION B=%d target=True draft=True combined=True selector=True mtp_graph=%s",
                 bs,

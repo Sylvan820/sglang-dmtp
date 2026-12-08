@@ -232,12 +232,25 @@ class QSAMTPGraph:
         return head, self._copy_logits(output.next_token_logits)
 
 
+def _pool_index_view(buffer):
+    """Index one-byte floats as raw bytes without converting FP8 numerically."""
+    if buffer.is_floating_point() and buffer.element_size() == 1:
+        return buffer.view(torch.uint8)
+    return buffer
+
+
+def _snapshot_pool_rows(buffer, rows):
+    # Preserve buffer identity and dtype, including non-contiguous destinations.
+    value = _pool_index_view(buffer).index_select(0, rows).view(buffer.dtype).clone()
+    return buffer, rows, value
+
+
 def snapshot_pool(pool, locations, req_indices=None):
     rows = torch.cat((locations.long(), locations.new_zeros(1))).unique()
     snapshots = []
     for layer in pool.full_attention_layer_id_mapping:
         for buffer in pool.get_kv_buffer(layer):
-            snapshots.append((buffer, rows, buffer.index_select(0, rows).clone()))
+            snapshots.append(_snapshot_pool_rows(buffer, rows))
     if req_indices is not None:
         reqs = torch.cat((req_indices.long(), req_indices.new_zeros(1))).unique()
         reqs = (
@@ -245,25 +258,23 @@ def snapshot_pool(pool, locations, req_indices=None):
             + torch.arange(pool.qsa_ring_size, device=reqs.device)
         ).flatten()
         for buffer in pool.qsa_key_state_buffer_pool:
-            snapshots.append((buffer, reqs, buffer.index_select(0, reqs).clone()))
+            snapshots.append(_snapshot_pool_rows(buffer, reqs))
         buffer = pool.qsa_rope_position_buffer
-        snapshots.append((buffer, reqs, buffer.index_select(0, reqs).clone()))
+        snapshots.append(_snapshot_pool_rows(buffer, reqs))
         compressed = (rows // pool.qsa_compress_ratio).unique()
         for buffer in pool.qsa_compressed_k_buffer_pool:
-            snapshots.append(
-                (buffer, compressed, buffer.index_select(0, compressed).clone())
-            )
+            snapshots.append(_snapshot_pool_rows(buffer, compressed))
     return snapshots
 
 
 def restore_pool(snapshots):
     for buffer, rows, value in snapshots:
-        buffer.index_copy_(0, rows, value)
+        _pool_index_view(buffer).index_copy_(0, rows, _pool_index_view(value))
 
 
 def assert_pool(snapshots):
     for buffer, rows, expected in snapshots:
-        actual = buffer.index_select(0, rows)
+        actual = _pool_index_view(buffer).index_select(0, rows)
         torch.testing.assert_close(
             actual.contiguous().view(torch.uint8),
             expected.contiguous().view(torch.uint8),
@@ -289,12 +300,16 @@ def assert_prefill_pool(snapshots, pool):
     for buffer, rows, expected in snapshots:
         if id(buffer) in ring_ids:
             active = rows >= pool.qsa_ring_size
+            indexed_buffer = _pool_index_view(buffer)
+            indexed_expected = _pool_index_view(expected)
             dump_actual = (
-                buffer.index_select(0, rows[~active]).contiguous().view(torch.uint8)
+                indexed_buffer.index_select(0, rows[~active])
+                .contiguous()
+                .view(torch.uint8)
             )
-            dump_expected = expected[~active].contiguous().view(torch.uint8)
+            dump_expected = indexed_expected[~active].contiguous().view(torch.uint8)
             dump_different_bytes += int((dump_actual != dump_expected).count_nonzero())
-            assert_pool([(buffer, rows[active], expected[active])])
+            assert_pool([(buffer, rows[active], indexed_expected[active])])
         else:
             assert_pool([(buffer, rows, expected)])
     return dump_different_bytes

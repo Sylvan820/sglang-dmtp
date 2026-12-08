@@ -520,8 +520,15 @@ class NativeQSAMTP:
                 snapshot_pool,
             )
 
-            initial_check = bs not in self.graph.checked
-            first = initial_check or os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") == "1"
+            initial_check = (
+                os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK", "0") == "1"
+                and bs not in self.graph.checked
+            )
+            first = (
+                initial_check
+                or os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") == "1"
+                or os.getenv("SGLANG_DMTP_QSA_RECHECK_ALL") == "1"
+            )
             before = (
                 snapshot_pool(self.runner.token_to_kv_pool, locations, req_indices)
                 if first
@@ -562,7 +569,7 @@ class NativeQSAMTP:
                             reference_logits,
                         )
                     if (
-                        initial_check
+                        bs not in self.graph.checked
                         or os.getenv("SGLANG_DMTP_QSA_WARN_RECHECK") != "1"
                     ):
                         raise
@@ -649,8 +656,12 @@ class NativeQSAMTP:
             tuple(p > 0 for p in batch.extend_prefix_lens_cpu or ()),
         )
         check = (
-            key not in self.kv_only_checked
+            (
+                os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK", "0") == "1"
+                and key not in self.kv_only_checked
+            )
             or os.getenv("SGLANG_DMTP_QSA_CHECK_ALL") == "1"
+            or os.getenv("SGLANG_DMTP_QSA_RECHECK_ALL") == "1"
         )
         pool, model = self.runner.token_to_kv_pool, self.runner.model
         graph = self.runner.prefill_cuda_graph_runner
