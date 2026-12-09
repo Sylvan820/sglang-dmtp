@@ -30,6 +30,7 @@ class PrefetchedT1State:
     def __init__(self, capacity):
         self.capacity = capacity
         self.buffers = None
+        self._reads = {}
 
     def save(self, slots, values, valid_slots=None):
         if self.buffers is None:
@@ -46,11 +47,36 @@ class PrefetchedT1State:
         return values
 
     def load_checked(self, slots, expected_slots, lengths, block_ids, temperatures, greedy,
-                     valid_slots=None):
+                     valid_slots=None, *, check=True):
+        # Request-owned inputs are copied into shape-static read storage. The
+        # production B=1 greedy caller has already checked CPU request ownership;
+        # debug callers retain the full device state contract on every read.
+        if not check:
+            values, valid = self._read_storage(slots.numel())
+            if slots.is_cuda:
+                widths = tuple(math.prod(value.shape[1:]) for value in values)
+                _load_checked[(slots.numel(), triton.cdiv(max(widths), 256))](
+                    self.buffers, values, slots, slots, slots, block_ids,
+                    slots, slots, valid, slots, False, widths, self.capacity,
+                    slots.stride(0), 0, 0, *block_ids.stride(), 0, 0, 256,
+                    CHECK=False)
+            else:
+                for out, source in zip(values, self.buffers):
+                    torch.index_select(source, 0, slots, out=out)
+                block_ids[:, 1].copy_(values[0][:, 0])
+            return values
         values, valid = self._checked_values(
             slots, expected_slots, lengths, block_ids, temperatures, greedy, valid_slots)
         torch._assert_async(valid.all(), 'Stale QSA T1 slot/length/anchor/sampling state')
         return values
+
+    def _read_storage(self, bs):
+        if bs not in self._reads:
+            self._reads[bs] = (
+                tuple(value.new_empty((bs, *value.shape[1:])) for value in self.buffers[:4]),
+                torch.empty(bs, device=self.buffers[0].device, dtype=torch.bool),
+            )
+        return self._reads[bs]
 
     def _checked_values(self, slots, expected_slots, lengths, block_ids, temperatures, greedy,
                         valid_slots=None):
@@ -74,9 +100,9 @@ class PrefetchedT1State:
                 or any(t.device != slots.device for t in
                        (*self.buffers, expected_slots, lengths, block_ids, temperatures, greedy))):
             raise ValueError('Invalid checked T1 request layout')
-        values = tuple(value.new_empty((bs, *value.shape[1:])) for value in self.buffers[:4])
+        values, valid_buffer = self._read_storage(bs)
         if slots.is_cuda:
-            valid = torch.empty(bs, device=slots.device, dtype=torch.bool)
+            valid = valid_buffer
             widths = tuple(math.prod(value.shape[1:]) for value in values)
             _load_checked[(bs, triton.cdiv(max(widths), 256))](
                 self.buffers, values, slots, expected_slots, lengths, block_ids,
@@ -132,7 +158,7 @@ def _load_checked(SOURCES, OUTPUTS, SLOTS, EXPECTED, LENGTHS, IDS, TEMP, GREEDY,
                   WIDTHS: tl.constexpr, CAPACITY: tl.constexpr,
                   S0: tl.constexpr, E0: tl.constexpr, L0: tl.constexpr,
                   I0: tl.constexpr, I1: tl.constexpr, T0: tl.constexpr,
-                  G0: tl.constexpr, BLOCK: tl.constexpr):
+                  G0: tl.constexpr, BLOCK: tl.constexpr, CHECK: tl.constexpr = True):
     row, tile = tl.program_id(0), tl.program_id(1)
     slot = tl.load(SLOTS + row*S0)
     bounded = (slot > 0) & (slot < CAPACITY)
@@ -143,13 +169,15 @@ def _load_checked(SOURCES, OUTPUTS, SLOTS, EXPECTED, LENGTHS, IDS, TEMP, GREEDY,
                         bounded & (offset < width), other=0)
         tl.store(OUTPUTS[field]+row*width+offset, value, offset < width)
     if tile == 0:
-        ok = bounded & (slot == tl.load(EXPECTED+row*E0))
-        if HAS_VALID:
-            ok &= tl.load(VALID_SLOTS+slot, bounded, other=0)
-        ok &= tl.load(SOURCES[6]+slot, bounded, other=0) == tl.load(LENGTHS+row*L0)
-        ok &= tl.load(SOURCES[7]+slot, bounded, other=0) == tl.load(IDS+row*I0)
-        ok &= tl.load(SOURCES[4]+slot, bounded, other=0) == tl.load(TEMP+row*T0)
-        ok &= tl.load(SOURCES[5]+slot, bounded, other=0) == tl.load(GREEDY+row*G0)
-        tl.store(VALID+row, ok)
+        ok = bounded
+        if CHECK:
+            ok &= slot == tl.load(EXPECTED+row*E0)
+            if HAS_VALID:
+                ok &= tl.load(VALID_SLOTS+slot, bounded, other=0)
+            ok &= tl.load(SOURCES[6]+slot, bounded, other=0) == tl.load(LENGTHS+row*L0)
+            ok &= tl.load(SOURCES[7]+slot, bounded, other=0) == tl.load(IDS+row*I0)
+            ok &= tl.load(SOURCES[4]+slot, bounded, other=0) == tl.load(TEMP+row*T0)
+            ok &= tl.load(SOURCES[5]+slot, bounded, other=0) == tl.load(GREEDY+row*G0)
+            tl.store(VALID+row, ok)
         token = tl.load(SOURCES[0]+slot, bounded, other=0)
         tl.store(IDS+row*I0+I1, token, ok)

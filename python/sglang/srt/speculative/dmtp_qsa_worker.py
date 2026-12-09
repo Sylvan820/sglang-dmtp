@@ -140,6 +140,16 @@ class QSAController:
         self._commit_ready_event = None
         self._commit_done_event = None
         self._commit_pending = False
+        # B1 A/B did not show an end-to-end win from the extra early graph
+        # staging. Keep the safe deferred implementation available for tuning.
+        self.defer_t1 = (
+            os.getenv("SGLANG_DMTP_QSA_DEFER_T1", "0") == "1"
+            and self.two_graphs
+            and self.fused_state_read
+            and self.gpu_commit
+        )
+        self._commit_inputs_done_event = None
+        self._fast_t1_request = None
         if self.fused_state_read and not self.gpu_commit:
             raise ValueError("Fused T1 reads require GPU commit state")
         if self.gpu_commit and not self.direct_pack:
@@ -189,6 +199,24 @@ class QSAController:
             torch.cuda.current_stream().wait_event(self._commit_done_event)
             self._commit_pending = False
 
+    def wait_commit_inputs(self):
+        # The next block preparation overwrites locations borrowed by pack.
+        # Only wait for those reads, not the Native transformer/head/selector.
+        if self._commit_pending and self._commit_inputs_done_event is not None:
+            torch.cuda.current_stream().wait_event(self._commit_inputs_done_event)
+
+    def _fast_t1_enabled(self):
+        return (
+            self.two_graphs
+            and self.fused_state_read
+            and self.gpu_request_state
+            and os.getenv("SGLANG_DMTP_QSA_FAST_T1", "1") == "1"
+            and not any(
+                os.getenv("SGLANG_DMTP_QSA_" + name) == "1"
+                for name in ("PARITY_CHECK", "CHECK_ALL", "RECHECK_ALL")
+            )
+        )
+
     def _restore_native_prefix(self, batch, index, prefix, next_token):
         if self.target_hc_cache is None or self.native.private_mapping is None:
             raise ValueError("QSA prefix reconstruction needs HC and private native KV")
@@ -224,6 +252,7 @@ class QSAController:
         from sglang.srt.speculative.eagle_utils import _eagle_prefill_tail_tokens
 
         self.wait_commit()
+        self._fast_t1_request = None
         lengths = [int(n) for n in batch.extend_lens]
         prefixes = [int(n) for n in batch.prefix_lens]
         slots = batch.req_pool_indices.tolist()
@@ -315,6 +344,22 @@ class QSAController:
 
     def t1(self, batch, block_ids):
         self.wait_commit()
+        # B=1 greedy continuation: no per-step sampling tensors, allocations,
+        # weight walks or redundant slot dictionary reconstruction. Prefill
+        # invalidates the identity cache; non-greedy/debug retain strict reads.
+        if (
+            self._fast_t1_enabled()
+            and len(batch.reqs) == 1
+            and batch.sampling_info.is_all_greedy
+            and self._fast_t1_request is batch.reqs[0]
+        ):
+            self.batch, self.sampling = batch, batch.sampling_info
+            _, ids, q, self.prepared_embeds = self.state_bank.load_checked(
+                batch.req_pool_indices, None, None, block_ids, None, None, check=False
+            )
+            self.t1_sparse = (ids, q)
+            self.graph_used.update(t1_combined=True, conditioner=True)
+            return
         states = []
         gpu_state = getattr(self, "gpu_request_state", False)
         fused_read = getattr(self, "fused_state_read", False)
@@ -467,6 +512,8 @@ class QSAController:
                 block_ids[:, 1].copy_(tokens[:, 0])
             self.t1_sparse = (ids, q)
             self.graph_used.update(t1_combined=not fresh, conditioner=not fresh)
+            if len(batch.reqs) == 1 and self.sampling.is_all_greedy:
+                self._fast_t1_request = batch.reqs[0]
             return
         self.hidden = torch.stack([s.head for s in states])
         result = self.t1_combined.run(self.hidden, block_ids, self.sampling)
@@ -548,6 +595,7 @@ class QSAController:
             self._commit_stream = torch.cuda.Stream(device=candidates.device)
             self._commit_ready_event = torch.cuda.Event()
             self._commit_done_event = torch.cuda.Event()
+            self._commit_inputs_done_event = torch.cuda.Event()
         main_stream = torch.cuda.current_stream()
         commit_stream = self._commit_stream
         self._commit_ready_event.record(main_stream)
@@ -618,6 +666,8 @@ class QSAController:
                 accept_len=accept_len if gpu_commit else None,
                 new_lengths=new_lengths if gpu_commit else None,
             )
+            if self._commit_inputs_done_event is not None:
+                self._commit_inputs_done_event.record()
             head, _ = self.native.forward(
                 tokens=prepared.tokens,
                 hc=prepared.hc,
