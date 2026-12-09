@@ -231,6 +231,7 @@ class CombinedTest(unittest.TestCase):
         embeddings = torch.randn(2, 8, 8)
         namespace = dict(
             torch=torch,
+            defer_t1=False,
             dmtp=SimpleNamespace(prepared_embeds=embeddings),
             bs=2,
             draft_slots=8,

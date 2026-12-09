@@ -16,7 +16,7 @@ SOURCE = Path(os.environ.get('WORKER_SOURCE', str(
 )))
 
 
-def stage(batch, mrope=True, model=None):
+def stage(batch, mrope=True, model=None, hc=False):
     tree = ast.parse(SOURCE.read_text())
     blocks = [node for node in ast.walk(tree) if isinstance(node, ast.If)
               and any(isinstance(s, ast.Assign) and any(
@@ -25,11 +25,12 @@ def stage(batch, mrope=True, model=None):
                   for t in s.targets) for s in node.body)]
     if not blocks:
         return
-    assert len(blocks) == 1
+    assert len(blocks) == 2
     worker = NS(draft_model=model if model is not None else NS(layers=[NS(self_attn=NS(
         rotary_emb=NS(mrope_section=[11, 11, 10] if mrope else None)))]))
-    exec(compile(ast.Module(body=blocks, type_ignores=[]), str(SOURCE), 'exec'),
-         {'self': worker, 'forward_batch': batch})
+    exec(compile(ast.Module(body=sorted(blocks, key=lambda n: n.lineno),
+                           type_ignores=[]), str(SOURCE), 'exec'),
+         {'self': worker, 'forward_batch': batch, 'dmtp': NS(uses_hc=hc)})
 
 
 class MRoPEStagingTest(unittest.TestCase):
@@ -73,6 +74,19 @@ class MRoPEStagingTest(unittest.TestCase):
         batch = NS(positions=torch.arange(8), mrope_positions=None)
         stage(batch, model=NS(layers=[NS(self_attn=NS())]))
         self.assertIsNone(batch.mrope_positions)
+
+    def test_hc_text_fallback_without_model_mrope_flag(self):
+        batch = NS(positions=torch.arange(8) + 2048, mrope_positions=None)
+        stage(batch, mrope=False, hc=True)
+        torch.testing.assert_close(batch.mrope_positions,
+                                   batch.positions[None].expand(3, -1),
+                                   rtol=0, atol=0)
+
+    def test_hc_preserves_explicit_positions(self):
+        explicit = torch.arange(24).reshape(3, 8)
+        batch = NS(positions=torch.arange(8), mrope_positions=explicit)
+        stage(batch, mrope=False, hc=True)
+        self.assertIs(batch.mrope_positions, explicit)
 
 
 if __name__ == '__main__':
