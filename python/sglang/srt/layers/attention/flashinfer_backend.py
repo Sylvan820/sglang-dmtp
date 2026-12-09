@@ -15,12 +15,15 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.attention.kv_indices import spec_kv_index_token_blocks
@@ -207,6 +210,62 @@ def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
     return int(spec_info.num_tokens_per_req)
 
 
+@triton.jit
+def _dmtp_b1_fill_layout(PREFIX, LENGTH, QO, KV, WIDTH: tl.constexpr):
+    length = tl.load(PREFIX) + WIDTH
+    tl.store(LENGTH, length)
+    tl.store(QO, 0)
+    tl.store(QO + 1, WIDTH)
+    tl.store(KV, 0)
+    tl.store(KV + 1, length)
+
+
+def _dmtp_b1_static_layout(wrapper, prefix_lens, width):
+    """Fill capture-owned CSR buffers; only the committed GPU length changes."""
+    lengths = getattr(wrapper, "_dmtp_b1_lens", None)
+    if lengths is None:
+        lengths = torch.empty(1, dtype=torch.int32, device=prefix_lens.device)
+        wrapper._dmtp_b1_lens = lengths
+    qo, kv = wrapper._qo_indptr_buf, wrapper._paged_kv_indptr_buf
+    if prefix_lens.is_cuda:
+        _dmtp_b1_fill_layout[(1,)](prefix_lens, lengths, qo, kv, width, num_warps=1)
+    else:
+        # CPU contract tests use the same owned storage and layout.
+        length = int(prefix_lens[0]) + width
+        lengths.fill_(length)
+        qo[0], qo[1], kv[0], kv[1] = 0, width, 0, length
+    return qo, kv, lengths
+
+
+def _dmtp_b1_host_layout(wrapper, seq_lens_cpu, width, window_left):
+    """B=1 exact host layout; never read GPU state.
+
+    The caller must pass the resolved committed prefix plus the DRAFT width,
+    not the allocator bound or Target width. Even +1 changes split scheduling.
+    """
+    if seq_lens_cpu.device.type != "cpu" or seq_lens_cpu.numel() != 1:
+        raise ValueError("DMTP host layout requires B=1 exact CPU lengths")
+    bound = int(seq_lens_cpu[0])
+    prefix_bound = max(0, bound - width)
+    length = (
+        prefix_bound if window_left < 0 else min(prefix_bound, window_left)
+    ) + width
+    key = (width, length, window_left)
+    cached = getattr(wrapper, "_dmtp_host_layout", None)
+    if cached is None or cached[0] != key:
+        cached = (
+            key,
+            (
+                torch.tensor([0, width], dtype=torch.int32),
+                torch.tensor([0, length], dtype=torch.int32),
+                torch.tensor([length], dtype=torch.int32),
+                length,
+            ),
+        )
+        wrapper._dmtp_host_layout = cached
+    return cached[1]
+
+
 def fast_prefill_plan(
     self,
     qo_indptr: torch.Tensor,
@@ -350,6 +409,9 @@ def fast_prefill_plan(
         uniform_q_len,
         False,  # fixed_uniform_q_len
     ]
+    # Rebuild the device scheduling workspace even when the host layout is
+    # unchanged. Only immutable CPU layout tensors are cached by the DMTP
+    # caller; this workspace may be shared with other attention wrappers.
     self._plan_info = self._cached_module.plan(*args)
 
 
@@ -372,6 +434,11 @@ class FlashInferAttnBackend(AttentionBackend):
         super().__init__()
         self.prefill_backend = "fa2"
         self.decode_backend = "fa2"
+        self._dmtp_swa_fast_plan = (
+            model_runner.is_draft_worker
+            and hasattr(model_runner.model, "mtp_prefix_conditioner")
+            and os.getenv("SGLANG_DMTP_QSA_FAST_DFLASH_PLAN", "1") == "1"
+        )
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool = model_runner.token_to_kv_pool
@@ -1021,6 +1088,24 @@ class FlashInferAttnBackend(AttentionBackend):
             # EAGLE uses the separate opt-in branch below because it must
             # also pack its actual tree mask on every replay.
             for w in self.prefill_cuda_graph_metadata[bs]:
+                w.begin_forward = partial(fast_prefill_plan, w)
+
+        if (
+            in_capture
+            and self._dmtp_swa_fast_plan
+            and bs == 1
+            and forward_mode.is_target_verify()
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and getattr(spec_info, "custom_mask", None) is None
+            and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            and self.prefill_backend == "fa2"
+        ):
+            for w in self.prefill_cuda_graph_metadata[bs]:
+                w._dmtp_fast_plan = True
+                w._dmtp_static_args = (
+                    os.getenv("SGLANG_DMTP_QSA_STATIC_DFLASH_ARGS", "1") == "1"
+                )
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         if (
@@ -2305,6 +2390,7 @@ class FlashInferIndicesUpdaterPrefill:
                 multi_item_params=multi_item_params,
                 cross_attention_custom_mask=swa_paged_custom_mask,
                 window=window if wrapper_id == 0 else None,
+                seq_lens_cpu=seq_lens_cpu,
                 plan=plan,
             )
 
@@ -2478,8 +2564,20 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
-            kv_indices, kv_indptr, qo_indptr, custom_mask = (
-                spec_info.generate_attn_arg_prefill(
+            static_args = (
+                getattr(wrapper_paged, "_dmtp_static_args", False)
+                and getattr(spec_info, "dmtp_exact_host_lens", False)
+                and bs == 1
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+                and spec_info.ragged_verify_layout is None
+                and spec_info.custom_mask is None
+            )
+            check_static = (
+                static_args and os.getenv("SGLANG_DMTP_QSA_PARITY_CHECK") == "1"
+            )
+            reference = None
+            if not static_args or check_static:
+                reference = spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
                     paged_kernel_lens=paged_kernel_lens,
                     paged_kernel_lens_sum=paged_kernel_lens_sum,
@@ -2488,7 +2586,42 @@ class FlashInferIndicesUpdaterPrefill:
                     kind=read_kind,
                     window=window,
                 )
-            )
+            if static_args:
+                qo_indptr, kv_indptr, lengths = _dmtp_b1_static_layout(
+                    wrapper_paged, paged_kernel_lens, spec_info.num_tokens_per_req
+                )
+                # Keep the pack launch bounded by this batch, including on a
+                # translating pool whose grid is sized from out.numel().
+                kv_indices = wrapper_paged._paged_kv_indices_buf[
+                    : paged_kernel_lens_sum + spec_info.num_tokens_per_req
+                ]
+                runner_ids.pack_read_stream(
+                    plan,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=lengths,
+                    indptr=kv_indptr,
+                    out=kv_indices,
+                    kv_start_idx=None if window is None else window.start,
+                    kind=read_kind,
+                )
+                custom_mask = None
+                if check_static:
+                    ref_ids, ref_kv, ref_qo, ref_mask = reference
+                    torch.testing.assert_close(qo_indptr, ref_qo, rtol=0, atol=0)
+                    torch.testing.assert_close(kv_indptr, ref_kv, rtol=0, atol=0)
+                    count = int(ref_kv[-1])
+                    torch.testing.assert_close(
+                        kv_indices[:count], ref_ids[:count], rtol=0, atol=0
+                    )
+                    assert ref_mask is None
+                    if not getattr(wrapper_paged, "_dmtp_static_args_checked", False):
+                        logger.info(
+                            "DMTP_DFLASH_STATIC_ARGS_STRICT_PASS B=1 "
+                            "qo_kv_indptr_and_live_indices_exact=True"
+                        )
+                        wrapper_paged._dmtp_static_args_checked = True
+            else:
+                kv_indices, kv_indptr, qo_indptr, custom_mask = reference
 
         # extend part
         if use_ragged:
@@ -2551,11 +2684,33 @@ class FlashInferIndicesUpdaterPrefill:
         num_tokens_per_req = (
             spec_info.num_tokens_per_req if spec_info is not None else None
         )
+        begin_forward = wrapper_paged.begin_forward
+        if getattr(wrapper_paged, "_dmtp_fast_plan", False) and not getattr(
+            spec_info, "dmtp_exact_host_lens", False
+        ):
+            # Mirrorless/allocator-only fallback must NOT plan from a bound.
+            begin_forward = wrapper_paged.plan
+            wrapper_paged._dmtp_plan_key = None
         uses_fast_prefill = (
-            hasattr(wrapper_paged.begin_forward, "func")
-            and wrapper_paged.begin_forward.func is fast_prefill_plan
+            hasattr(begin_forward, "func") and begin_forward.func is fast_prefill_plan
         )
-        if uses_fast_prefill:
+        if uses_fast_prefill and getattr(wrapper_paged, "_dmtp_fast_plan", False):
+            # Exact total for full; min(prefix, window) + width for SWA.
+            assert use_custom_mask is None and not use_ragged and bs == 1
+            qo_host, kv_host, lens_host, maximum = _dmtp_b1_host_layout(
+                wrapper_paged,
+                seq_lens_cpu,
+                num_tokens_per_req,
+                window.window_left if window is not None else -1,
+            )
+            paged_plan_kwargs = dict(
+                qo_indptr_host=qo_host,
+                kv_indptr_host=kv_host,
+                kv_lens_host=lens_host,
+                max_q_len=num_tokens_per_req,
+                max_kv_len=maximum,
+            )
+        elif uses_fast_prefill:
             assert seq_lens_cpu is not None, (
                 "fast_prefill_plan replay requires host-known seq_lens_cpu (got None)"
             )
@@ -2605,7 +2760,7 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
-        wrapper_paged.begin_forward(
+        begin_forward(
             qo_indptr,
             kv_indptr,
             kv_indices,

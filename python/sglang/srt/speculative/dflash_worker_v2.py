@@ -4,6 +4,7 @@ import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
     rebuild_compact_draft_req_to_token_func,
@@ -1447,9 +1448,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         None. Its compact rows must name those ids, like its writes do."""
         if not self.draft_model_runner.token_to_kv_pool.follows_target_swa_ids:
             return None
-        assert (
-            self.use_compact_draft_cache
-        ), "a draft pool on the target's SWA ids needs the compact window"
+        assert self.use_compact_draft_cache, (
+            "a draft pool on the target's SWA ids needs the compact window"
+        )
         return self.model_runner.token_to_kv_pool_allocator.full_to_swa_index_mapping
 
     def _maybe_merge_trained_mask_embedding(self) -> None:
@@ -2405,7 +2406,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         ]
         self._accept_bonus_buffer_cap = new_cap
 
-    def _next_accept_bonus_buffers(self, bs: int) -> tuple[
+    def _next_accept_bonus_buffers(
+        self, bs: int
+    ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -2586,6 +2589,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._validate_phase1_sampling_support(batch)
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            if getattr(self._dmtp_controller, "defer_t1", False):
+                # Target prefill may reuse the previous verify's HC output.
+                self._dmtp_controller.wait_commit()
             self._wait_for_fused_hicache_load(batch)
             # Target prefill: capture DFlash aux hidden states for prompt tokens.
             batch_output = self.target_worker.forward_batch_generation(
@@ -2776,6 +2782,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         block_size = int(self.block_size)
+        if getattr(self._dmtp_controller, "defer_t1", False):
+            self._dmtp_controller.wait_commit_inputs()
         self._ensure_draft_block_buffers(bs)
         assert self._draft_block_ids_buf is not None
         assert self._draft_block_positions_buf is not None
@@ -2863,12 +2871,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             if single_anchor
             else (block_ids[:, :draft_slots].contiguous() if d9_mode else block_ids)
         )
-        if dmtp is not None:
+        defer_t1 = getattr(dmtp, "defer_t1", False)
+        if dmtp is not None and not defer_t1:
             dmtp.t1(batch, draft_ids)
             if d9_mode:
                 block_ids[:, 1].copy_(draft_ids[:, 1])
-        prepared = dmtp.prepared_embeds if dmtp is not None else None
-        if prepared is not None:
+        prepared = dmtp.prepared_embeds if dmtp is not None and not defer_t1 else None
+        if defer_t1:
+            input_embeds = None
+        elif prepared is not None:
             input_embeds = prepared.reshape(bs * draft_slots, -1)
         else:
             if self._full_embed_gpu is not None:
@@ -2928,9 +2939,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             # prefix lengths, not the full allocator reservation length.
             draft_seq_lens = prefix_lens
             if batch.seq_lens_cpu is not None:
-                # Host bound = committed prefix + one verify block.
+                # Draft reads prefix + draft_slots, NOT the Target verify
+                # width (DMTP uses 8 vs 9). A one-token overestimate can change
+                # FlashInfer split scheduling at tile boundaries.
                 seq_lens_cpu.copy_(batch.seq_lens_cpu)
-                seq_lens_cpu.add_(block_size)
+                seq_lens_cpu.add_(draft_slots)
                 draft_seq_lens_sum = int(seq_lens_cpu.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
                 # GPU-only backend: reserved is a safe over-estimate.
@@ -2944,6 +2957,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if dmtp is not None:
             self._draft_block_spec_info.custom_mask = dmtp.mask(draft_seq_lens)
+            self._draft_block_spec_info.dmtp_exact_host_lens = (
+                batch.seq_lens_cpu is not None and not self.use_compact_draft_cache
+            )
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
@@ -3019,6 +3035,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         if dmtp is not None:
             forward_batch.mtp_prefix_scheduler_ready = True
             forward_batch.mtp_prefix_preconditioned = True
+            if (
+                getattr(dmtp, "uses_hc", False)
+                and forward_batch.mrope_positions is None
+            ):
+                # Match the HC draft's eager text-position fallback. Capture
+                # always binds an MRoPE buffer; leaving this field None makes
+                # graph staging skip it and retain zeros or an older batch.
+                # Do not gate on model_is_mrope: language-model-only serving
+                # clears that flag even when the draft uses an MRoPE module.
+                forward_batch.mrope_positions = forward_batch.positions.unsqueeze(
+                    0
+                ).expand(3, -1)
 
         if self.selector is not None or self.lilicorr is not None:
             self._selector_sample = None
@@ -3032,6 +3060,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            if defer_t1:
+                graph = self.draft_model_runner.decode_cuda_graph_runner
+                if graph is not None and graph.can_run_graph(forward_batch):
+                    # Attention planning and all T1-independent staging can run
+                    # while the previous Native commit finishes on its stream.
+                    graph.load_batch(forward_batch)
+                    forward_batch.mark_forward_metadata_ready()
+                dmtp.t1(batch, draft_ids)
+                if d9_mode:
+                    block_ids[:, 1].copy_(draft_ids[:, 1])
+                forward_batch.input_embeds = dmtp.prepared_embeds.reshape(
+                    bs * draft_slots, -1
+                )
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
 
@@ -3061,8 +3102,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                         "DMTP DF unexpectedly fell back from its captured graph"
                     )
                 checked.add(bs)
-            draft_next = dmtp.proposal(draft_hidden.view(bs, draft_slots, -1),
-                                      draft_ids, positions_2d)
+            draft_next = dmtp.proposal(
+                draft_hidden.view(bs, draft_slots, -1), draft_ids, positions_2d
+            )
         elif (
             self._is_domino
             and self._draft_sampler is not None
@@ -3345,14 +3387,27 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         _dmtp_async_launched = False
         if dmtp is not None and hasattr(dmtp, "commit_async"):
-            dmtp.graph_used['target'] = bool(can_run_cuda_graph)
+            dmtp.graph_used["target"] = bool(can_run_cuda_graph)
             if getattr(dmtp, "uses_hc", False):
-                dmtp.commit_async(candidates, accept_len, bonus, None, new_seq_lens,
-                                  verify_out_cache_loc_2d, hc=logits_output.dmtp_target_hc)
+                dmtp.commit_async(
+                    candidates,
+                    accept_len,
+                    bonus,
+                    None,
+                    new_seq_lens,
+                    verify_out_cache_loc_2d,
+                    hc=logits_output.dmtp_target_hc,
+                )
                 logits_output.dmtp_target_hc = None
             else:
-                dmtp.commit_async(candidates, accept_len, bonus, None, new_seq_lens,
-                                  verify_out_cache_loc_2d)
+                dmtp.commit_async(
+                    candidates,
+                    accept_len,
+                    bonus,
+                    None,
+                    new_seq_lens,
+                    verify_out_cache_loc_2d,
+                )
             _dmtp_async_launched = True
 
         if self._need_mamba_verify_commit:
@@ -3414,7 +3469,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             commit_lens=commit_lens,
         )
 
-        if _dmtp_async_launched:
+        if _dmtp_async_launched and not getattr(dmtp, "defer_t1", False):
             dmtp.wait_commit()
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.

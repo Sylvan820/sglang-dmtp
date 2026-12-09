@@ -42,6 +42,41 @@ Keep `--repeats` and `--output-tokens` identical across runs. Use `CHUNKED_PREFI
 
 ## Reference Measurements
 
+### December 9: B1 Static Planning and T1 Reads
+
+The DMTP FlashInfer SWA graph path now uses exact host lengths and reusable B1 CSR buffers. Draft and Target verification widths remain distinct (8 versus 9 for the measured checkpoint). Both SWA and full-attention wrappers still refresh the underlying C++ plan each step; only immutable host layouts are cached. Missing exact CPU lengths, compact caches, masks, unsupported backends, and larger batches retain the original planner.
+
+Greedy B1 continuation can reuse shape-static T1 read storage after request ownership has been checked. New requests and prefill invalidate the shortcut. Explicit parity/recheck flags retain strict state validation. Defaults are `SGLANG_DMTP_QSA_FAST_DFLASH_PLAN=1`, `SGLANG_DMTP_QSA_STATIC_DFLASH_ARGS=1`, and `SGLANG_DMTP_QSA_FAST_T1=1`; set each to `0` for its ablation. Deferred T1 preparation remains experimental and **off** (`SGLANG_DMTP_QSA_DEFER_T1=0`).
+
+The isolated Qwen4-35B-A3B report measured four L20X GPUs, TP4/BF16, greedy B1, 2,051 prompt tokens, and 256 generated tokens. Repeated prompts reused 2,048 tokens. Each process had two warmup pairs followed by five measured cold/hit pairs:
+
+| Recipe | Cold TTFT | Cache-Hit TTFT | Cold Decode ms/step | Cache-Hit Decode ms/step |
+| :--- | ---: | ---: | ---: | ---: |
+| Previous pipeline | 84.758 ms | 130.357 ms | 8.4970 | 8.5101 |
+| Final static CSR + small prefill buckets + Triton GDN graph | 82.560 ms | 45.935 ms | 7.9878 | 7.9979 |
+| Same final recipe, static CSR off | 80.290 ms | 42.826 ms | 8.1170 | 8.1161 |
+
+Decode step time fell about 6%; the adjacent CSR ablation saved about 0.12-0.13 ms/step. The 64.8% cache-hit TTFT reduction also requires the small Target prefill buckets and Triton GDN graph configuration below, not just the planner changes. These are sequential-process reference measurements, not a guarantee of identical text or a universal throughput gain. The separate pure-DFlash2 reference was about 8.10 ms/step, with different draft architecture and acceptance trajectories.
+
+The source report passed CPU tests in both parity modes, TP4 strict 2,051/4,099-token cold/hit serving, and per-rank live CSR comparisons. These GPU results belong to the isolated implementation; the public port has its own CPU regression checks.
+
+For the B1 short-prefix configuration, keep the general launcher defaults unchanged and use an explicit override:
+
+```bash
+TARGET_MODEL=/path/to/Qwen4-35B-A3B \
+DRAFT_MODEL=/path/to/Qwen4-35B-A3B-DMTP \
+TP_SIZE=4 MAX_RUNNING_REQUESTS=1 \
+SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND=1 \
+bash scripts/dmtp/serve_qwen4_35b.sh \
+  --cuda-graph-bs-prefill 4 16 32 4096 \
+  --linear-attn-prefill-backend triton
+
+python scripts/dmtp/test_prefix_reuse.py \
+  --base-url http://127.0.0.1:39532 --output-tokens 256
+```
+
+All four prefill buckets are needed to preserve GDN chunk-size compatibility; `[4, 4096]` alone is not equivalent. The smoke script uses tokenizer-dependent prompts and does not reproduce the exact reference input. Set `SGLANG_DMTP_QSA_PARITY_CHECK=1` when starting a separate correctness run, not a timing run. Native MTP prefill remains eager/KV-only.
+
 ### December 8: FP8 Snapshots and Opt-In Parity
 
 Pool snapshots, restore, and strict assertions now access one-byte floating tensors through aliasing `uint8` views. This preserves all FP8 bit patterns and non-contiguous storage without numerical conversion. First-shape parity checks are disabled by default; enable `SGLANG_DMTP_QSA_PARITY_CHECK=1` for diagnosis, or `CHECK_ALL` / `RECHECK_ALL` for repeated checks. Normal asynchronous commit no longer waits for a parity pass when diagnostics are disabled.
